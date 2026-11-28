@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/irnutsmurt/Cubic.Heroes/releases/tag/v0.2.0-beta.5"><b>Download the beta (0.2.0-beta.5: Windows and Linux)</b></a>
+  <a href="https://github.com/irnutsmurt/Cubic.Heroes/releases/tag/v0.2.0-beta.6"><b>Download the beta (0.2.0-beta.6: Windows and Linux)</b></a>
   &nbsp;·&nbsp; <a href="#installation">Installation</a>
   &nbsp;·&nbsp; <a href="https://discord.gg/ZcafYCYb7A">Discord</a>
   &nbsp;·&nbsp; <a href="https://github.com/irnutsmurt/Cubic.Heroes/issues/new/choose">Report a bug</a>
@@ -56,13 +56,13 @@ This project doesn't include the game or its keys, and doesn't say where to get 
 **Install**
 
 1. **Download** the package for your system from the
-   [release page](https://github.com/irnutsmurt/Cubic.Heroes/releases/tag/v0.2.0-beta.5):
+   [release page](https://github.com/irnutsmurt/Cubic.Heroes/releases/tag/v0.2.0-beta.6):
 
    | Your system | Download |
    |---|---|
-   | Windows 10 or 11 | `Cubic.Heroes-0.2.0-beta.5-windows-x86_64.zip` |
-   | Linux, most desktops | `Cubic.Heroes-0.2.0-beta.5-x86_64.AppImage` (needs FUSE, which most desktops have) |
-   | Linux without FUSE, or as a plain folder | `Cubic.Heroes-0.2.0-beta.5-linux-x86_64.tar.xz` |
+   | Windows 10 or 11 | `Cubic.Heroes-0.2.0-beta.6-windows-x86_64.zip` |
+   | Linux, most desktops | `Cubic.Heroes-0.2.0-beta.6-x86_64.AppImage` (needs FUSE, which most desktops have) |
+   | Linux without FUSE, or as a plain folder | `Cubic.Heroes-0.2.0-beta.6-linux-x86_64.tar.xz` |
 
 2. **Put it where the game should live.** Extract the zip or the tarball: it unpacks to a `Cubic.Heroes` folder, and
    that folder *is* the installation. The AppImage: put it in a folder of yours and make it executable
