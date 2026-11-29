@@ -1579,6 +1579,17 @@ const Pipe* pipeline(const Rec* r, const rsx_vertex_layout_plan& layout, VkForma
     ProgParams pp = { vp, vp_bytes, fp, fp_size, fp_ctrl, cube, vol, vtex, layout.mask, bb, ucp, srgb,
                       0u, 0u, unnorm_mask, shadow_mask, gamma_units, expand_units,
                       { wpos[0], wpos[1] }, 0, shadow, gamma, expand, (const uint32_t (*)[3])unnorm };
+    // beta.7 G2 (development): DOTHEROES_PPFX_HLSL_DUMP=<dir> writes each PPFX program's translated text at its first
+    // use, named by the hash the pass map prints (ppfx_fp_<hash>.hlsl) -- the game's own program: never kept in git
+    if (const char* hd = getenv("DOTHEROES_PPFX_HLSL_DUMP")) {
+        std::string v2, p2;
+        uint32_t n2 = 0;
+        if (*hd && r->fp && programs_text(pp, v2, p2, &n2)) {
+            char path[600];
+            snprintf(path, sizeof path, "%s/ppfx_fp_%016llX.hlsl", hd, (unsigned long long)r->fp->hash);
+            if (FILE* f = fopen(path, "wb")) { fwrite(p2.data(), 1, p2.size(), f); fclose(f); }
+        }
+    }
     if (gpl_mode() != 2 && warm_take(k, &P)) {   // M9.2d: made by the warm-up before the draw; recorded as play met it
         s.nconst = P.nconst;
         recipe_record(k, s, pp);
