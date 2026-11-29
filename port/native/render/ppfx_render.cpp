@@ -1102,6 +1102,12 @@ uint64_t akey(uint32_t loc, uint32_t off) { return (uint64_t)loc << 32 | off; }
 // rectangles, the depth bias's slope, occlusion counts and WPOS are scaled here, and whatever goes back into guest
 // memory (transfers, the snapshot's reads) is made at the game's size. A change takes effect between two frames
 // (rescale_targets): every scaled target made again, its picture carried over.
+// beta.7 (issue #19): a reduced copy's draw that samples a scaled target reads an area-filtered copy of it at the
+// game's size instead (area_copy, by the PPFX draw): the game's reductions take their taps at its own texel
+// offsets, which on a scaled frame read only some of its pixels (at 3x, 1 in 9) -- the rest skipped, so fine
+// regular detail (the voxel grid, grass) folded into wide stripes in the blur and the bloom. Every pixel is
+// averaged instead, as the game's own 2x2 reduction does at its size. At scale 1 nothing changes.
+// DOTHEROES_PPFX_AREA_COPY=0 turns it off (comparisons).
 float s_scale = 1.0f;                                   // the scale targets are made at now
 uint32_t s_frame_gw = 1280, s_frame_gh = 720;           // the game's frame (its flips' size)
 int s_chain_scaled = -1;                                // DOTHEROES_RES_SCALE_CHAIN=1: the reduced copies scaled too
@@ -3783,8 +3789,7 @@ static bool skip_fp(uint64_t hash);
 // draw's GPU time is kept by its place in its frame (pass 0, 1, ...), and the frame's other GPU work beside it; the
 // 30th measured frame is described pass by pass -- its target, and the source of every texture it samples. Written
 // in the report (passtime / passmap lines). Gameplay only: frames before the trigger are never counted.
-// DOTHEROES_DOF_AREA=1 (issue #19's A/B): a PPFX draw into a target at the game's size (a post-effect's reduced copy)
-// that samples a target drawn at a larger scale samples an area-filtered copy of it at the game's size instead:
+// The area-filtered copy (beta.7 #19, the rendering resolution's rule above; G0 compared it as DOTHEROES_DOF_AREA):
 // halving blits (each an exact 2x2 average) while the image is at least twice the game's size, then one linear blit
 // to the game's size (every pixel read). Every channel is averaged, the alpha (the depth-of-field factor) included.
 int pt_on()
@@ -3797,9 +3802,9 @@ int area_on()
 {
     static int on = -1;
     if (on < 0) {
-        const char* e = getenv("DOTHEROES_DOF_AREA");
-        on = e && *e == '1';
-        if (on) fprintf(stderr, "[ppfx] DOTHEROES_DOF_AREA: reduced copies read a scaled target through an area-filtered copy\n");
+        const char* e = getenv("DOTHEROES_PPFX_AREA_COPY");
+        on = !(e && *e == '0');
+        if (!on) fprintf(stderr, "[ppfx] DOTHEROES_PPFX_AREA_COPY=0: reduced copies read scaled targets directly\n");
     }
     return on;
 }
@@ -3876,6 +3881,7 @@ Img* area_copy(Batch& b, Img* src)
     mark(b, kSectCopy);
     a.wgen = src->wgen;
     s_area_made++;
+    stats().n_area_copies++;
     return a.steps.back();
 }
 
@@ -3994,7 +4000,7 @@ void draw(const Rec* r)
             src = snap;
             stats().n_feedback++;
         }
-        // beta.7 G0 (#19's A/B): a reduced copy reads a scaled target through its area-filtered copy
+        // beta.7 (#19): a reduced copy reads a scaled target through its area-filtered copy (the rule above)
         bool area = false;
         if (src && !own && src->sc > 1.0f && t->sc == 1.0f && area_on()) { src = area_copy(b, src); area = true; }
         s_bfull_tex = false;

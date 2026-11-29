@@ -303,3 +303,37 @@ the bloom):
 
 **Risks found**: none that change the approach. To handle in G1: the other chains (dungeon, feedback), v1.00 and
 v1.01, the cost on the Vega 8 laptop, and a regression test with both arms.
+
+## 14. G1 results: issue #19 fixed in the renderer (2026-11-29)
+
+**The change** (port/native/render/ppfx_render.cpp, the rendering resolution's rule): a PPFX draw into a target kept at
+the game's size that samples a target drawn at a larger scale reads an area-filtered copy of it at the game's size
+(halving blits, each an exact 2x2 average, then one linear blit; made again only after its source's next write). On by
+default; `DOTHEROES_PPFX_AREA_COPY=0` turns it off for comparisons. The report counts the copies (`native
+area_copies`). Nothing changes at scale 1.
+
+**Where it applies** [M]: the field's chain (47 passes: the DoF's reduction, pass 1, and the bloom's, pass 11) and the
+first temple's (49 passes: the DoF is passes 1-4 there -- one blur level -- and the bloom's reduction is pass 6), both
+found by the same rule, no list of passes.
+
+**tests/dof_highres_check.py** (new; an installed game, offscreen, tests/scripts/dof_highres.drive at 720p and each
+size, the copy on and off), on v1.01 and v1.00 [M]:
+
+| | 1080p | 1440p | 4K |
+|---|---|---|---|
+| stripes (the foreground area-reduced to 720p, its mean difference from 720p) v1.01, off -> on | 1.06 -> 0.49 | 1.03 -> 0.70 | 2.01 -> 1.61 |
+| same, v1.00 | 1.06 -> 0.49 | 1.03 -> 0.70 | 2.01 -> 1.61 |
+| in-focus detail v1.01, off / on (within 3%) | 1.701 / 1.691 | 2.284 / 2.281 | 3.301 / 3.290 |
+| focus edge v1.01, off / on (within 3%) | 1.423 / 1.395 | 1.793 / 1.780 | 2.807 / 2.792 |
+
+- 720p: no copy made in either arm. Two runs' frames are never bit-identical (the game animates its final colour
+  matrix over time): the static region differs by at most one level between any two runs; the renderer's work at
+  scale 1 is unchanged by this stage, so 720p is as beta.6.
+- **Looked at, not only measured** (build/b7g/g1-v101, g1-v100): the moving 4K frames without the copy show
+  horizontal streak lines across the blurred ground, with it an even blur; the 1080p differences from 720p show
+  horizontal bands without, an even fine texture with.
+- **Cost, RTX 3070** (G0's gameplay timings, the same code): +0.10 ms at 1080p, +0.13 at 1440p, +0.40 at 4K (2.14 ->
+  2.53 ms a frame; the game stays CPU-bound at about 230 fps). More than the plan's estimate: each copy reads the
+  whole scaled image (bandwidth), twice a frame (the DoF's and the bloom's). A single-pass shader would save only the
+  intermediate step (about a tenth). At the Steam Deck's native resolution the scale is 1: no copy, no cost.
+  Linux's Vega 8 cost: requested from the Linux instance.

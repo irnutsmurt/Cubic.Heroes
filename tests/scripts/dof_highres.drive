@@ -1,0 +1,30 @@
+# Issue #19 (beta.7): the depth of field above the game's size -- tests/dof_highres_check.py runs it at each rendering
+# resolution (DOTHEROES_RENDER_RES), the area-filtered copy on and off. The castle front from a fixed save: the
+# grass, trees and water behind the hero and the foreground blurred by the game's depth of field. Six full-size frames
+# standing (the game's own animation moving), then six while walking left.
+#! saves build/checkpoints/castle-front
+#! env DOTHEROES_DEV_STATE=1 PS3_VERBOSE=0 SHOT_EVERY=0 DUMP=1 SHOT_FULL=1 PS3RECOMP_VK_DUMP_EVERY=1 DOTHEROES_FPS=30
+#! secs 240
+include ../scenarios/common.drive
+
+log TitleMovie 120
+sleep 6
+call continue
+sleep 8
+press CROSS                 # "Change characters?" NO, when a slow first start missed the first
+state life>0 60
+sleep 10
+shot still0
+shot still1
+shot still2
+shot still3
+shot still4
+shot still5
+write pad.txt 0x0080 1 3000
+shot move0
+shot move1
+shot move2
+shot move3
+shot move4
+shot move5
+sleep 1
