@@ -121,7 +121,7 @@ void r7_unmodelled(const Raster& ra, uint32_t prim);
     X(vkResetCommandBuffer) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdBeginRenderPass) \
     X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdSetViewport) X(vkCmdSetScissor) \
     X(vkCmdSetStencilReference) X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants) X(vkCmdBindDescriptorSets) \
-    X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdPipelineBarrier) \
+    X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdDraw) X(vkCmdPipelineBarrier) \
     X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdCopyBuffer) \
     X(vkCmdClearAttachments) X(vkCmdWriteTimestamp) X(vkCmdResetQueryPool) X(vkCreateQueryPool) \
     X(vkGetQueryPoolResults) X(vkCreateFence) X(vkGetFenceStatus) X(vkResetFences) X(vkWaitForFences) \
@@ -3896,6 +3896,65 @@ Img* area_copy(Batch& b, Img* src)
     return a.steps.back();
 }
 
+// ---- beta.7 G2 (issue #18): the depth of field's strength ------------------------------------------------------
+// DOTHEROES_DOF_STRENGTH, 0-100 (100, the game's own look, by default; the in-game menu sets it live through
+// dotheroes_set_dof_strength). The depth of field's composite is the PPFX draw into the frame's own target that
+// samples a snapshot of it -- the field's pass 9, the first temple's pass 4 (docs/BETA7_GRAPHICS_PLAN.md section 13):
+//   100   drawn as the game draws it;
+//   0     not drawn: the frame stays as the scene drew it, and the post-effects after it (bloom, glare, star, the
+//         final composite) go on from that;
+//   else  drawn, then mixed with the snapshot it was drawn from (the sharp frame) by a pass of our own:
+//         out = sharp + s (composite - sharp) -- the same blur, less of it, never more than the game's.
+std::atomic<int> s_dof{ -1 };
+int dof_now()
+{
+    int v = s_dof.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = getenv("DOTHEROES_DOF_STRENGTH");
+        v = e && *e ? atoi(e) : 100;
+        v = v < 0 ? 0 : v > 100 ? 100 : v;
+        s_dof.store(v, std::memory_order_relaxed);
+        if (v != 100) fprintf(stderr, "[ppfx] the depth of field's strength: %d%%\n", v);
+    }
+    return v;
+}
+// the mix: a full-frame triangle sampling unit 0 (the composite's own snapshot, in the composite's own descriptor
+// set), blended into the target by the constant alpha: dst = src (1 - s) + dst s
+const char* const kDofMixVs =
+    "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+    "VO main(uint id : SV_VertexID) {\n"
+    "    VO o; float2 p = float2((id << 1) & 2, id & 2);\n"
+    "    o.uv = p; o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0); return o;\n"
+    "}\n";
+const char* const kDofMixPs =
+    "Texture2D    rsx_tex[16] : register(t0);\n"
+    "SamplerState rsx_samp[16] : register(s0);\n"
+    "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+    "float4 main(VO i) : SV_TARGET0 { return rsx_tex[0].Sample(rsx_samp[0], i.uv); }\n";
+std::map<VkFormat, VkPipeline> s_dofmix;
+bool s_dofmix_failed = false;
+VkPipeline dofmix_pipeline(VkFormat rt)
+{
+    auto it = s_dofmix.find(rt);
+    if (it != s_dofmix.end()) return it->second;
+    if (s_dofmix_failed) return VK_NULL_HANDLE;
+    VkShaderModule vsm = spirv_module(kDofMixVs, RSX_SHADER_STAGE_VERTEX), fsm = spirv_module(kDofMixPs, RSX_SHADER_STAGE_FRAGMENT);
+    VkPipeline p = VK_NULL_HANDLE;
+    PipeState ps = {};
+    ps.kind = kPipeAsp; ps.rt = (uint32_t)rt; ps.df = (uint32_t)VK_FORMAT_UNDEFINED;
+    ps.color_mask = 0xFFFFFFFFu; ps.blend = 1;
+    ps.blend_sf_rgb = ps.blend_sf_a = 0x8004;   // ONE_MINUS_CONSTANT_ALPHA: the sharp frame's share
+    ps.blend_df_rgb = ps.blend_df_a = 0x8003;   // CONSTANT_ALPHA: the composite's
+    ps.blend_eq_rgb = ps.blend_eq_a = 0x8006;   // ADD
+    if (!vsm || !fsm || make_pipeline(ps, vsm, fsm, &p) != VK_SUCCESS || !p) {
+        s_dofmix_failed = true;
+        report_add("render: the depth of field's mix pass could not be made -- its strength is all (above 0) or nothing");
+        return VK_NULL_HANDLE;
+    }
+    return s_dofmix[rt] = p;
+}
+
+
 void draw(const Rec* r)
 {
     Batch& b = batch(r->frame);
@@ -3921,6 +3980,18 @@ void draw(const Rec* r)
     apply_handoffs(b, r);
     Img* t = target_image(sf.color_location[0] ? 1u : 0u, sf.color_offset[0], rt, bpp, W, H);
     if (!t) { unsupported(r, "target image"); return; }
+    // beta.7 G2: the depth of field's composite -- the draw into the frame's own target that samples it -- skipped
+    // at strength 0 (only it: the game rebuilds the passes before it from the focus every few frames, so which of
+    // them feed nothing else can't be known ahead; they cost about 0.1 ms on an RTX 3070 and keep running)
+    bool is_dof = false;
+    {
+        const uint64_t tkey = akey(sf.color_location[0] ? 1u : 0u, sf.color_offset[0]);
+        const uint32_t su = r->fp ? rsx_fp_texture_units(r->fp->bytes.data(), (uint32_t)r->fp->bytes.size()) : 0;
+        for (uint32_t u = 0; u < 16 && !is_dof; u++)
+            is_dof = (su >> u & 1) && st.samp[u].enable && akey(st.tex[u].location ? 1u : 0u, st.tex[u].offset) == tkey;
+        is_dof = is_dof && t->gw == s_frame_gw && t->gh == s_frame_gh;
+        if (is_dof && dof_now() == 0) { stats().n_dof_skipped++; return; }
+    }
     if (sf.color_location[0]) { t->main_dirty = 1; t->guest_pitch = sf.color_pitch[0]; }   // R6: main memory: written back
     // the vertex layout and the vertices
     rsx_vertex_layout_plan layout;
@@ -4121,6 +4192,22 @@ void draw(const Rec* r)
     occ_end(b);
     F.vkCmdEndRenderPass(b.cb);
     mark(b, pti >= 0 ? (Sect)(16 + pti) : kSectDraw);   // beta.7 G0
+    if (is_dof) {   // beta.7 G2: below full strength, mixed with the sharp frame it was drawn from
+        const int sp = dof_now();
+        VkPipeline mp = sp > 0 && sp < 100 ? dofmix_pipeline(rt) : VK_NULL_HANDLE;
+        if (mp) {
+            access(b.cb, t, kAttach);
+            F.vkCmdBeginRenderPass(b.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+            F.vkCmdBindPipeline(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, mp);
+            const float k[4] = { 0.0f, 0.0f, 0.0f, sp / 100.0f };
+            F.vkCmdSetBlendConstants(b.cb, k);
+            F.vkCmdBindDescriptorSets(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pl, 0, 1, &set, 0, nullptr);
+            F.vkCmdDraw(b.cb, 3, 1, 0, 0);
+            F.vkCmdEndRenderPass(b.cb);
+            mark(b, kSectDraw);
+            stats().n_dof_mixed++;
+        }
+    }
     t->written = 1;
     b.records++;
     stats().n_draws++;
@@ -7218,3 +7305,9 @@ void passtime_report(FILE* f)
     fputs(s_pt_map.c_str(), f);
 }
 }  // namespace ppfx
+
+// beta.7 G2: the depth of field's strength, live (the in-game menu)
+extern "C" void dotheroes_set_dof_strength(int pct)
+{
+    ppfx::s_dof.store(pct < 0 ? 0 : pct > 100 ? 100 : pct, std::memory_order_relaxed);
+}

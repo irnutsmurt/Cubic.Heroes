@@ -4920,7 +4920,8 @@ static void page_settings()
             std::sort(cycle.begin(), cycle.end(), [&](const std::string& a, const std::string& b) { return px(a) < px(b); });
             shown = val;
             for (char& c : shown) if (c == 'x') { shown.replace(&c - &shown[0], 1, " x "); break; }
-        } else if (key == "DOTHEROES_VOLUME_MASTER" || key == "DOTHEROES_VOLUME_MUSIC" || key == "DOTHEROES_VOLUME_SFX") {
+        } else if (key == "DOTHEROES_VOLUME_MASTER" || key == "DOTHEROES_VOLUME_MUSIC" || key == "DOTHEROES_VOLUME_SFX" ||
+                   key == "DOTHEROES_DOF_STRENGTH") {   // beta.7 (#18): the depth of field, 0-100%
             cycle = { "0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100" };
             shown = val + "%";
         } else if (key == "DOTHEROES_SKIP_LOGOS" || key == "DOTHEROES_VSYNC" || key == "DOTHEROES_MUTE" || key == "DOTHEROES_OVERLAY_HINT" ||

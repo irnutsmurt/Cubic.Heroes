@@ -26,6 +26,8 @@
    "help": "The game runs at the same speed at every frame rate."},
   {"key": "DOTHEROES_FPS_CUSTOM", "owner": "game", "type": "int", "min": 20, "max": 1000, "default": "90",
    "applies": "restart", "category": "Display", "label": "Custom frame limit"},
+  {"key": "DOTHEROES_DOF_STRENGTH", "owner": "game", "type": "int", "min": 0, "max": 100, "default": "100",
+   "applies": "live", "category": "Display", "label": "Depth of field"},
   {"key": "DOTHEROES_PERF_OVERLAY", "owner": "game", "type": "enum", "values": ["off", "fps", "graph"],
    "default": "off", "applies": "restart", "category": "Display", "label": "Performance overlay",
    "labels": {"off": "Off", "fps": "Frame rate", "graph": "Frame rate and frame times"}},

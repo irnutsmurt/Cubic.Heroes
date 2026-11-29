@@ -1,0 +1,30 @@
+# the depth of field's strength on Settings > Graphics by controller (beta.7, issue #18), up: from 50% (the down
+# script's) right five times back to 100% (tests/launcher_dof_setting.py checks what is saved)
+until 200000 PLAY
+wait 30
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+until 20000 Graphics
+expect Graphics
+down
+wait 20
+seek 8000 down 50%
+expect 50%
+right
+wait 15
+right
+wait 15
+right
+wait 15
+right
+wait 15
+right
+wait 30
+expect 100%
+quit

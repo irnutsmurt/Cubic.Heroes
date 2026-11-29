@@ -4429,6 +4429,8 @@ void write_report()
             (unsigned long long)s.n_handoff_copies, (unsigned long long)s.n_snapshot_copies);
     fprintf(f, "native area_copies %llu (reductions of scaled targets read through an area-filtered copy)\n",
             (unsigned long long)s.n_area_copies.load());
+    fprintf(f, "native dof_composites skipped %llu mixed %llu (the depth of field's strength below 100%%)\n",
+            (unsigned long long)s.n_dof_skipped.load(), (unsigned long long)s.n_dof_mixed.load());
     passtime_report(f);   // beta.7 G0
     fprintf(f, "walker_ms bridge %.1f of which crosscheck %.1f\n", s.bridge_ns / 1e6, s.xcheck_ns / 1e6);
     fprintf(f, "compare differ_in_frames_the_crosscheck_flagged %llu differ_elsewhere %llu\n",

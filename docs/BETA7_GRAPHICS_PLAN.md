@@ -351,3 +351,44 @@ size, the copy on and off), on v1.01 and v1.00 [M]:
   the CPU on this machine); at 1080p it is already a single step, so a shader of our own would not make it much
   cheaper. At 1080p the frame stays inside the 60 fps budget (12.9 of 16.7 ms); at 1440p this GPU is over it with
   or without the copy. At the game's own size (720p, the Steam Deck's native output) nothing is copied.
+
+## 15. G2 results: the depth of field's strength (issue #18) (2026-11-29)
+
+**The setting:** `DOTHEROES_DOF_STRENGTH`, 0-100 % (100, the game's own look, by default), on the launcher's Graphics
+tab (10 % steps, controller, keyboard and mouse) and on the in-game menu's Display & Graphics page, live; saved in
+config/dotheroes.cfg.
+
+**How** (port/native/render/ppfx_render.cpp): the composite is the PPFX draw into the frame's own target that samples
+it (the field's pass 9, the temple's pass 4).
+- **100 %:** drawn as the game draws it. Nothing else changes.
+- **0 %:** not drawn. Bloom, glare, star and the final composite run on from the sharp frame.
+- **1-99 %:** drawn, then mixed with the sharp snapshot it was drawn from by a small pass of our own:
+  out = sharp + s (composite - sharp). The blur is the same, less of it.
+- **Why a mix, not the game's weights scaled:** the composite (its translated program, read locally) blends toward
+  three blur levels by ramps of the scene's alpha, and adds an edge term that uses the blur levels' own alpha.
+  Scaling only the ramps would leave that edge term at full strength: halos at low settings.
+- **At 0 % only the composite is skipped.** The passes before it rebuild their shape from the focus every few frames
+  (measured: 71 changes in 635 frames, never the same shape for more than 17 in a row). Which of them feed nothing
+  else therefore can't be known before they draw, and a wrong guess would show stale images. They cost about 0.1 ms
+  on an RTX 3070 and keep running.
+- **Above 100 %: not implemented.** Only the game's own weights could give more blur than the original. That changes
+  where the blur starts (the transition bands), and was not shown to be free of artifacts. Left for a decision.
+
+**Tests** [M]:
+- **tests/dof_strength_check.py** (new; tests/scripts/dof_strength_live.drive): the in-game menu by its test input, as
+  a controller drives it, takes the setting from 100 % to 50 % to 0 % live. The blurred foreground gets sharper at
+  each step (its fine structure 1.28 -> 3.65 -> 6.92). The composites are mixed, then skipped, and the menu saved 0.
+  PASS on v1.01 and on v1.00.
+- **tests/launcher_dof_setting.py** (new; tests/scripts/dof_strength_down.nav, dof_strength_up.nav): Settings >
+  Graphics by controller, left five times shows and saves 50, right five times shows and saves 100. PASS at 1280x800
+  and 1280x720.
+- **tests/dof_highres_check.py at 4K with G2 in, the default 100 %:** PASS.
+- **Other checks:** the settings unit tests 17 of 17. The launcher's page tests: settings_tabs PASS at both sizes;
+  five_pages PASS at 1280x800, and at 1280x720 once failed waiting for the offline update check's text, then
+  passed twice running alone (that check's timing, not this change).
+- **Gameplay GPU time a frame, RTX 3070** (uncapped, held placement):
+
+  | | 100 % | 50 % | 0 % |
+  |---|---|---|---|
+  | 1280x720 | 1.16 ms | 1.18 ms | 1.16 ms |
+  | 3840x2160 | 2.52 ms | 2.92 ms (the mix reads the full-size snapshot) | 2.09 ms (composite and its snapshot copy skipped) |

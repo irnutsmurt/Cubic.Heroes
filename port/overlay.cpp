@@ -60,6 +60,7 @@ void rsx_vulkan_backend_request_display(int mode, int vsync) __attribute__((weak
 void nsm_set_volumes(float master, float music, float effects, int mute) __attribute__((weak));
 int dotheroes_set_frame_limit(const char* value);   /* main.cpp: 1 when applied at once */
 int dotheroes_set_render_resolution(const char* value, const char* custom);   /* main.cpp (M11.2f): live */
+void dotheroes_set_dof_strength(int pct) __attribute__((weak));   /* ppfx_render.cpp (beta.7 #18): live */
 void prompts_set_choice(const char* v);   /* prompts.cpp (M11.2g) */
 void cellPad_set_pad_binding(int game_bit, uint32_t pad_bits) __attribute__((weak));
 int cellPad_set_key_binding(int game_bit, const char* key_name) __attribute__((weak));
@@ -160,7 +161,9 @@ std::vector<Item> page_items(int p)
                  { "DOTHEROES_RENDER_RES", "Rendering resolution",
                    { { "native", "Native (the display's)" }, { "1280x720", "1280 x 720" }, { "1920x1080", "1920 x 1080" },
                      { "2560x1440", "2560 x 1440" }, { "3840x2160", "3840 x 2160" }, { "custom", "Custom" } }, 1, "native" },
-                 { "DOTHEROES_VSYNC", "VSync", onoff, 1, "1" } };
+                 { "DOTHEROES_VSYNC", "VSync", onoff, 1, "1" },
+                 /* beta.7 (#18): live; 100% the game's own look, 0% none */
+                 { "DOTHEROES_DOF_STRENGTH", "Depth of field", percent(), 1, "100" } };
     case P_AUDIO:
         return { { "DOTHEROES_VOLUME_MASTER", "Master volume", percent(), 1, "100" },
                  { "DOTHEROES_VOLUME_MUSIC", "Music volume", percent(), 1, "100" },
@@ -343,6 +346,11 @@ int apply(const Item& it, const std::string& v)
         return dotheroes_set_render_resolution(v.c_str(), c != g_vals.end() ? c->second.c_str() : "");
     }
     if (k.rfind("DOTHEROES_VOLUME_", 0) == 0 || k == "DOTHEROES_MUTE") { apply_volumes(); return nsm_set_volumes ? 1 : 0; }
+    if (k == "DOTHEROES_DOF_STRENGTH") {   /* beta.7 (#18) */
+        if (!dotheroes_set_dof_strength) return 0;
+        dotheroes_set_dof_strength(atoi(v.c_str()));
+        return 1;
+    }
     if (k == "LAUNCHER_PROMPTS") {   /* the game's own prompts and screens (the save list) follow the same choice */
         put_env("PS3_UI_PROMPTS", v == "nintendo" ? "switch" : v == "auto" ? "" : v.c_str());
         prompts_set_choice(v.c_str());   /* M11.2g: the game's textures and text, at once */

@@ -1,0 +1,31 @@
+# the depth of field's strength on Settings > Graphics by controller (beta.7, issue #18), down: the row found by its
+# value (the only 100% on that tab), left five times to 50% (tests/launcher_dof_setting.py checks what is saved)
+until 200000 PLAY
+wait 30
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+until 20000 Graphics
+expect Graphics
+down
+wait 20
+seek 8000 down 100%
+expect 100%
+left
+wait 15
+left
+wait 15
+left
+wait 15
+left
+wait 15
+left
+wait 30
+expect 50%
+shot dof-50
+quit
