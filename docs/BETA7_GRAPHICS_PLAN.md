@@ -520,7 +520,21 @@ blur, where moire or a wrong average shows, in 8-bit levels.)
 | 2560x1440 | 1.41 -> 1.52 ms (+0.11) | 0.49 -> 0.58 (+0.10) |
 | 3840x2160 | 2.51 -> 2.70 ms (+0.19) | 0.73 -> 0.90 (+0.17) |
 
-The Vega 8 numbers are requested from the Linux instance.
+**Cost on the Linux laptop** [M] (the Linux instance, W-REQ-42: d44ae28, v1.00 release configuration, Ryzen 5 5500U's
+Vega 8, RADV RENOIR, Mesa 26.2.7, offscreen, uncapped, one 75 s run each; RADV allows up to 16x):
+
+| | Game default | 4x | 16x |
+|---|---|---|---|
+| 1280x720 | 8.39 ms | 8.62 (+0.23) | 8.41 (+0.01) |
+| 1920x1080 | 12.97 ms | 13.25 (+0.27) | 13.55 (+0.58, +4.4%) |
+| 2560x1440 | 18.21 ms | 18.94 (+0.72) | 19.30 (+1.08, +5.9%) |
+
+- At 720p both are within run-to-run variation (G1's identical runs differed by 0.10 ms).
+- The cost is all in the scene's draws. It is about 10-14 times the RTX 3070's.
+- 1080p at 16x stays within the 60 fps budget (13.5 of 16.7 ms). 1440p is over it on this GPU at any setting
+  (G1's finding).
+- Game default (the default) costs nothing. On a low-power GPU, 4x takes the whole visual gain (above) for half the
+  cost of 16x at 1080p.
 
 **Tests:**
 - `tests/texture_filtering_check.py` (+ `tests/scripts/texture_filtering_live.drive`), on an installed game,
