@@ -425,5 +425,44 @@ the exact rectangle the backend letterboxes it into (the backend's own rule, mir
 - **Settings:** DOTHEROES_SCALING in the schema; the launcher's Graphics tab and the in-game menu.
   tests/launcher_dof_setting.py now also takes Scaling to Sharp and back by controller and checks it is saved (PASS
   at 1280x800 and 1280x720). The settings unit tests and the launcher's settings_tabs test PASS.
-- **Not yet verified on screen:** in a real window the output size comes from the swapchain. Offscreen, the test
-  stand-in exercises the same code; a short on-screen run needs the owner's go-ahead.
+**Verified on screen** [M] (2026-11-29, with the owner's permission; the installed game, real windows on the RTX 3070's
+1920x1080 display, the castle front; screen grabs every 2 s beside the frame dumps):
+
+| Scenario | Window | What was checked | Result |
+|---|---|---|---|
+| 4K into a window (3:1) | 1280x720, resized live to 1600x900 and back, then borderless and back | frame size each time; grabs against dumps | PASS |
+| 1440p into 1080p (1.33:1) | 1920x1080 borderless | frame size; grab against dump | PASS |
+| 720p into 1080p (1.5x) | 1920x1080 borderless | Smooth (the blit, unchanged) | PASS |
+| 540p into 1080p (2x) | 1920x1080 borderless | Smooth, then Sharp | PASS |
+| 360p into 720p (2x) | 1280x720 windowed, resized live to 1600x1000 and back | Smooth, Sharp, Smooth again, live; letterboxing | PASS |
+
+- **The present copy is 1:1:** every frame dump has the window's size (or, for a window of another shape, its
+  letterboxed rectangle). The screen grabs match the dumps: HUD mean difference 0.26-0.47 levels at the same size, 0.92-1.00
+  in the letterboxed window. A second scaling would blur the HUD by several levels.
+- **No clipping, alignment or aspect problems:** the 1600x1000 window shows the 1600x900 frame. The best alignment is
+  50 rows down, with black bars of exactly 50 rows above and below. Only Windows 11's rounded window corners show in
+  the bottom corner pixels. The swapchain is rebuilt at each resize, and the frame follows (1280x720 to 1600x900 to
+  1280x720).
+- **HUD text at 3:1** (4K in a 1280x720 window): crisp and readable. The strokes are the true average of the 3x3 they
+  cover, with no dropped pixels.
+- **Sharp keeps whole pixels:** at 2x, 100% of 2x2 blocks are identical (1.000), against 0.006-0.007 for Smooth in
+  the same run. No filtering is seen inside a block.
+- **Live switching:** Smooth to Sharp to Smooth in the in-game menu (Display & Graphics > Scaling), three changes
+  logged. The frame changed at the next present each time, with no restart and no glitch frame.
+- **Resizing:** the frames after resizing back are the same kind as before (HUD 1.03 levels from the frame before the
+  resize, within the run's own frame-to-frame animation), with no stale frame or garbage edge.
+- **Borderless to windowed at 1920x1080:** the window keeps 1920x1080, since a 1920x1080 client area can't fit the
+  1920x1080 display with a title bar. This is expected, not a G3 change.
+- **Performance:** the on-screen runs were capped at 60 fps with VSync, with screen grabs and frame dumps running.
+  - Their GPU times per frame (8-13 ms) reflect the GPU's lowered clocks at that light load, not the work. They are
+    not comparable with the uncapped offscreen timings, and G3 isn't what raises them: the 720p into 1080p Smooth run
+    (G3 is the old blit there) reads as high as the others.
+  - G3's own cost stays the uncapped offscreen A/B above (+0.05 ms for the area filter, +0.02 ms for Sharp).
+  - No pipeline was built in play in any of the five on-screen runs (0 frames held building). Frame pacing on
+    screen wasn't timed separately; an uncapped on-screen A/B (VSync off) is a three-minute run if wanted.
+- **Seen in passing (not G3):** at 360p the grass shows concentric moire rings in the rendered frame itself (the dump,
+  before the present stage). That is texture minification, which G5 (anisotropic filtering) addresses.
+- Comparison images (game-derived, kept locally, never committed): s1-4k-in-720-hud-x2, s4-540-to-1080 smooth/sharp,
+  t1-smooth-vs-sharp-hud-3x, t1-grab-1600x1000-letterboxed, t1-after-resize-back.
+
+**G3 is validated** (the owner: "If everything passes, consider G3 validated and continue with G4 ... and G5").
