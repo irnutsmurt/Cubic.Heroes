@@ -392,3 +392,38 @@ it (the field's pass 9, the temple's pass 4).
   |---|---|---|---|
   | 1280x720 | 1.16 ms | 1.18 ms | 1.16 ms |
   | 3840x2160 | 2.52 ms | 2.92 ms (the mix reads the full-size snapshot) | 2.09 ms (composite and its snapshot copy skipped) |
+
+## 16. G3 results: the present stage (2026-11-29)
+
+**The change** (port/native/render/ppfx_render.cpp, present_native): the frame reaches the window already scaled to
+the exact rectangle the backend letterboxes it into (the backend's own rule, mirrored), so the backend's blit is 1:1.
+- **Rendering resolution above the output (supersampling):** our area filter, a shader averaging every source pixel
+  under each output pixel in linear light (the display buffer is gamma 2.2).
+- **Below the output:** Settings > Graphics > Scaling: **Smooth** (the default: bilinear, as before) or **Sharp (whole
+  pixels)** (each source pixel a block of whole output pixels, only the seams blended). Live in the in-game menu too.
+- **The same size:** copied, as before.
+- `DOTHEROES_PRESENT_FILTER=blit` gives back the old blit (comparisons). `DOTHEROES_PRESENT_TEST_OUTPUT=WxH` stands in
+  for a window offscreen (tests), so frame dumps show what a window would.
+
+**Measured offscreen** [M] (the castle front, static regions, against the 4K frame reduced in linear light):
+
+| Output from 4K | HUD text: blit | HUD text: area filter |
+|---|---|---|
+| 1920x1080 (2:1) | 1.39 | 1.28 |
+| 2560x1440 (1.5:1) | 1.31 | 1.30 |
+| 1280x720 (3:1) | **5.45** | **1.00** |
+
+(Mean absolute difference, 8-bit levels.)
+- At 2:1 a blit is already a true 2x2 average (in gamma space). At 1.5:1 it reads every pixel, with uneven weights.
+  At 3:1 it reads only the middle pixel of each 3x3, which the area filter fixes.
+- The trade-off, seen at 1:1: from 4K to a 720p window the blit's strokes look harder but are point samples (they
+  shimmer in motion); the area filter's are the true average, slightly softer.
+- **Sharp, 720p to 1440p:** 100 % of 2x2 blocks identical (whole pixels), and 0.72 from the 720p frame scaled by whole
+  pixels, against Smooth's 6.50. At 1.5x the seams are blended.
+- **Cost, RTX 3070, gameplay:** 4K to 1080p, area filter +0.05 ms over the blit (2.61 against 2.56 ms a frame);
+  720p to 1440p, Sharp +0.02 ms (1.17 against 1.15).
+- **Settings:** DOTHEROES_SCALING in the schema; the launcher's Graphics tab and the in-game menu.
+  tests/launcher_dof_setting.py now also takes Scaling to Sharp and back by controller and checks it is saved (PASS
+  at 1280x800 and 1280x720). The settings unit tests and the launcher's settings_tabs test PASS.
+- **Not yet verified on screen:** in a real window the output size comes from the swapchain. Offscreen, the test
+  stand-in exercises the same code; a short on-screen run needs the owner's go-ahead.

@@ -61,6 +61,7 @@ void nsm_set_volumes(float master, float music, float effects, int mute) __attri
 int dotheroes_set_frame_limit(const char* value);   /* main.cpp: 1 when applied at once */
 int dotheroes_set_render_resolution(const char* value, const char* custom);   /* main.cpp (M11.2f): live */
 void dotheroes_set_dof_strength(int pct) __attribute__((weak));   /* ppfx_render.cpp (beta.7 #18): live */
+void dotheroes_set_scaling(int sharp) __attribute__((weak));   /* ppfx_render.cpp (beta.7 G3): live */
 void prompts_set_choice(const char* v);   /* prompts.cpp (M11.2g) */
 void cellPad_set_pad_binding(int game_bit, uint32_t pad_bits) __attribute__((weak));
 int cellPad_set_key_binding(int game_bit, const char* key_name) __attribute__((weak));
@@ -162,6 +163,9 @@ std::vector<Item> page_items(int p)
                    { { "native", "Native (the display's)" }, { "1280x720", "1280 x 720" }, { "1920x1080", "1920 x 1080" },
                      { "2560x1440", "2560 x 1440" }, { "3840x2160", "3840 x 2160" }, { "custom", "Custom" } }, 1, "native" },
                  { "DOTHEROES_VSYNC", "VSync", onoff, 1, "1" },
+                 /* beta.7: below the window's size, smooth (bilinear) or sharp (whole pixels); live */
+                 { "DOTHEROES_SCALING", "Scaling", { { "smooth", "Smooth" }, { "sharp", "Sharp (whole pixels)" } }, 1,
+                   "smooth" },
                  /* beta.7 (#18): live; 100% the game's own look, 0% none */
                  { "DOTHEROES_DOF_STRENGTH", "Depth of field", percent(), 1, "100" } };
     case P_AUDIO:
@@ -346,6 +350,11 @@ int apply(const Item& it, const std::string& v)
         return dotheroes_set_render_resolution(v.c_str(), c != g_vals.end() ? c->second.c_str() : "");
     }
     if (k.rfind("DOTHEROES_VOLUME_", 0) == 0 || k == "DOTHEROES_MUTE") { apply_volumes(); return nsm_set_volumes ? 1 : 0; }
+    if (k == "DOTHEROES_SCALING") {   /* beta.7 G3 */
+        if (!dotheroes_set_scaling) return 0;
+        dotheroes_set_scaling(v == "sharp");
+        return 1;
+    }
     if (k == "DOTHEROES_DOF_STRENGTH") {   /* beta.7 (#18) */
         if (!dotheroes_set_dof_strength) return 0;
         dotheroes_set_dof_strength(atoi(v.c_str()));

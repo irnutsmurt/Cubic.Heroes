@@ -1,9 +1,11 @@
-"""The depth of field's strength (beta.7, issue #18) set in the launcher by controller, and saved: on an installed
-game (--install), hidden (--nav-test), at each of --sizes:
+"""The Graphics tab's beta.7 settings set in the launcher by controller, and saved: the depth of field's strength
+(issue #18) and the scaling (G3). On an installed game (--install), hidden (--nav-test), at each of --sizes:
   - tests/scripts/dof_strength_down.nav: Settings > Graphics, the Depth of field row found by its value (100%), left
     five times -- 50% shown; the installation's settings then hold DOTHEROES_DOF_STRENGTH=50;
-  - tests/scripts/dof_strength_up.nav: from 50%, right five times -- 100% shown and saved again.
-The installation starts and ends at the default (100); nothing else of it changes.
+  - tests/scripts/dof_strength_up.nav: from 50%, right five times -- 100% shown and saved again;
+  - tests/scripts/scaling_sharp.nav and scaling_smooth.nav: the Scaling row (Smooth) to Sharp (whole pixels) and back,
+    DOTHEROES_SCALING saved as sharp, then smooth.
+The installation starts and ends at the defaults (100, smooth); nothing else of it changes.
 
   py -3 tests/launcher_dof_setting.py --install <Cubic.Heroes> [--launcher <the launcher to test>] [--sizes ...]
 """
@@ -19,13 +21,14 @@ import launcher_nav_pages as nav  # noqa: E402
 KEY = "DOTHEROES_DOF_STRENGTH"
 
 
-def saved(install):
+def saved(install, key=None):
     """the value in the installation's settings file ('' when not written: the default)"""
+    key = key or KEY
     for name in (os.path.join(install, "config", "dotheroes.cfg"), os.path.join(install, "dotheroes.cfg")):
         if os.path.exists(name):
             for ln in open(name, encoding="utf-8", errors="replace"):
                 k, _, v = ln.strip().partition("=")
-                if k.strip() == KEY:
+                if k.strip() == key:
                     return v.strip()
             return ""
     return ""
@@ -55,8 +58,8 @@ def main():
         if not ok:
             fails.append(what)
 
-    subprocess.run([worker(install), "--worker", "settings", "--install", install, "--set", f"{KEY}=100"],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run([worker(install), "--worker", "settings", "--install", install, "--set", f"{KEY}=100", "--set",
+                    "DOTHEROES_SCALING=smooth"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     check(saved(install) in ("", "100"), f"the start: {KEY} at the default ({saved(install) or 'not written'})")
     for size in [s.strip() for s in a.sizes.split(",") if s.strip()]:
         down = nav.run(os.path.join(ROOT, "tests", "scripts", "dof_strength_down.nav"), launcher, install, work,
@@ -67,6 +70,10 @@ def main():
                      a.timeout, size)
         check(up and saved(install) == "100", f"{size}: right five times: 100% shown, {saved(install) or 'nothing'} "
                                               f"saved")
+        for name, want in (("scaling_sharp", "sharp"), ("scaling_smooth", "smooth")):
+            ok = nav.run(os.path.join(ROOT, "tests", "scripts", name + ".nav"), launcher, install, work, a.timeout, size)
+            got = saved(install, "DOTHEROES_SCALING")
+            check(ok and got == want, f"{size}: Scaling by controller: {want} shown, {got or 'nothing'} saved")
     print("launcher dof setting:", "PASS" if not fails else f"FAIL ({len(fails)})", flush=True)
     return 0 if not fails else 1
 

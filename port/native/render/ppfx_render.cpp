@@ -6358,6 +6358,155 @@ void rescale_check(const Rec* r)
     rescale_targets(want, r->frame);
 }
 
+// ---- beta.7 G3: the present stage (docs/BETA7_GRAPHICS_PLAN.md section 4.1) ----------------------------------
+// The frame reaches the window scaled by us, to the exact rectangle the backend letterboxes it into (the backend's own
+// rule: the frame's aspect kept, centred), so the backend's blit is 1:1. Before, the backend's linear blit scaled it,
+// and a blit takes one bilinear sample an output pixel: at 2:1 a true 2x2 average, at 1.5:1 uneven, at 3:1 the middle
+// pixel of each 3x3 only -- no anti-aliasing from a rendering resolution above the window.
+//   above the output (supersampling): an area filter of our own -- every source pixel under an output pixel averaged,
+//     in linear light (the display buffer is gamma 2.2);
+//   below it: DOTHEROES_SCALING=smooth (the default: bilinear, as before) or sharp (each source pixel a block of whole
+//     output pixels, only the seams between blocks blended: the pixel art's edges kept);
+//   the same size: copied, as before.
+// DOTHEROES_PRESENT_FILTER=blit makes the scaling a linear blit again (comparisons). Offscreen there is no window:
+// DOTHEROES_PRESENT_TEST_OUTPUT=WxH (tests) stands in for one, so the frame dumps show what a window would.
+std::atomic<int> s_scaling{ -1 };   // 0 smooth, 1 sharp
+int scaling_now()
+{
+    int v = s_scaling.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = getenv("DOTHEROES_SCALING");
+        v = e && !strcmp(e, "sharp") ? 1 : 0;
+        s_scaling.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+int present_filter_blit()
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DOTHEROES_PRESENT_FILTER"); on = e && !strcmp(e, "blit"); }
+    return on;
+}
+const char* const kPresentVs =
+    "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+    "VO main(uint id : SV_VertexID) {\n"
+    "    VO o; float2 p = float2((id << 1) & 2, id & 2);\n"
+    "    o.uv = p; o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0); return o;\n"
+    "}\n";
+const char* const kPresentPs =
+    "Texture2D    rsx_tex[16] : register(t0);\n"
+    "SamplerState rsx_samp[16] : register(s0);\n"
+    "cbuffer PSConstants : register(b1) { float4 fp_constants[1]; float4 fp_alpha; };\n"
+    "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+    "float3 dec(float3 c) { return pow(max(c, 0.0), 2.2); }\n"
+    "float3 enc(float3 c) { return pow(max(c, 0.0), 1.0 / 2.2); }\n"
+    "float4 main(VO i) : SV_TARGET0 {\n"
+    "    float sw, sh; rsx_tex[0].GetDimensions(sw, sh);\n"
+    "    const float2 src = float2(sw, sh);\n"
+    "    const float2 uv = i.uv * fp_constants[0].xy;\n"
+    "    const float2 reg = src * fp_constants[0].xy;\n"
+    "    const float2 dst = fp_constants[0].zw;\n"
+    "    const float2 ratio = reg / dst;\n"
+    "    if (fp_alpha.x < 0.5) {\n"
+    "        const int nx = min((int)ceil(ratio.x) + 1, 8), ny = min((int)ceil(ratio.y) + 1, 8);\n"
+    "        float3 acc = (float3)0;\n"
+    "        for (int y = 0; y < ny; y++) for (int x = 0; x < nx; x++) {\n"
+    "            const float2 o = (float2(x, y) + 0.5) / float2(nx, ny) - 0.5;\n"
+    "            acc += dec(rsx_tex[0].SampleLevel(rsx_samp[0], uv + o * ratio / src, 0).rgb);\n"
+    "        }\n"
+    "        return float4(enc(acc / (float)(nx * ny)), 1.0);\n"
+    "    }\n"
+    "    const float2 t = uv * src;\n"
+    "    const float2 k = max(floor(dst / reg), 1.0);\n"
+    "    const float2 f = frac(t) - 0.5;\n"
+    "    const float2 r = 0.5 - 0.5 / k;\n"
+    "    const float2 e = (f - clamp(f, -r, r)) * k + 0.5;\n"
+    "    return float4(rsx_tex[0].SampleLevel(rsx_samp[0], (floor(t) + e) / src, 0).rgb, 1.0);\n"
+    "}\n";
+VkPipeline s_present_pipe = VK_NULL_HANDLE;
+bool s_present_failed = false;
+VkSampler s_present_smp = VK_NULL_HANDLE;
+Img* s_present_mid = nullptr;
+VkPipeline present_pipeline()
+{
+    if (s_present_pipe || s_present_failed) return s_present_pipe;
+    VkShaderModule vsm = spirv_module(kPresentVs, RSX_SHADER_STAGE_VERTEX), fsm = spirv_module(kPresentPs, RSX_SHADER_STAGE_FRAGMENT);
+    PipeState ps = {};
+    ps.kind = kPipeAsp; ps.rt = (uint32_t)VK_FORMAT_R8G8B8A8_UNORM; ps.df = (uint32_t)VK_FORMAT_UNDEFINED;
+    ps.color_mask = 0xFFFFFFFFu;
+    VkSamplerCreateInfo ci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    ci.magFilter = ci.minFilter = VK_FILTER_LINEAR; ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    ci.addressModeU = ci.addressModeV = ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (!vsm || !fsm || make_pipeline(ps, vsm, fsm, &s_present_pipe) != VK_SUCCESS || !s_present_pipe ||
+        F.vkCreateSampler(D.device, &ci, nullptr, &s_present_smp) != VK_SUCCESS) {
+        s_present_failed = true; s_present_pipe = VK_NULL_HANDLE;
+        report_add("render: the present stage's scaling pass could not be made -- the frame is scaled by a blit as before");
+    }
+    return s_present_pipe;
+}
+// the rectangle the backend letterboxes a frame of aspect fw:fh into, in an output of ow x oh (its own rule)
+void present_rect(uint32_t fw, uint32_t fh, uint32_t ow, uint32_t oh, uint32_t* rw, uint32_t* rh)
+{
+    const double fa = (double)fw / (double)fh, wa = (double)ow / (double)oh;
+    *rw = ow; *rh = oh;
+    if (wa > fa + 1e-3) *rw = (uint32_t)((double)oh * fa + 0.5);
+    else if (wa < fa - 1e-3) *rh = (uint32_t)((double)ow / fa + 0.5);
+}
+// the frame (t's fnw x fnh) scaled by the pass into an image of rw x rh (ours); nullptr when it can't be
+Img* present_scale(Batch& b, Img* t, uint32_t fnw, uint32_t fnh, uint32_t rw, uint32_t rh, bool down)
+{
+    VkPipeline p = present_pipeline();
+    if (!p) return nullptr;
+    if (!s_present_mid || s_present_mid->w != rw || s_present_mid->h != rh) {
+        if (s_present_mid) s_retired.push_back(s_present_mid);
+        s_present_mid = make_image(VK_FORMAT_R8G8B8A8_UNORM, rw, rh, 1, 4, true);
+        if (!s_present_mid) return nullptr;
+        s_present_mid->gw = rw; s_present_mid->gh = rh;
+    }
+    Img* m = s_present_mid;
+    const float c[8] = { (float)fnw / (float)t->w, (float)fnh / (float)t->h, (float)rw, (float)rh,
+                         down ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0f };
+    const VkDeviceSize o = upload(b, c, sizeof c);
+    if (o == ~(VkDeviceSize)0 || b.sets >= kSets) return nullptr;
+    VkDescriptorSetAllocateInfo dai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    dai.descriptorPool = b.dp; dai.descriptorSetCount = 1; dai.pSetLayouts = &s_dsl;
+    VkDescriptorSet set;
+    if (F.vkAllocateDescriptorSets(D.device, &dai, &set) != VK_SUCCESS) return nullptr;
+    b.sets++;
+    VkDescriptorImageInfo ii[16], si[16];
+    Img* srcs[16] = {};
+    for (uint32_t u = 0; u < 16; u++) {
+        ii[u] = { VK_NULL_HANDLE, s_dummy->view, sampled_layout() };
+        si[u] = { s_dummy_smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+    }
+    ii[0].imageView = t->view; si[0].sampler = s_present_smp; srcs[0] = t;
+    VkDescriptorBufferInfo bi[2] = { { b.up.b, o, sizeof c }, { b.up.b, o, sizeof c } };
+    write_set(set, bi, ii, si, srcs);
+    access(b.cb, t, kSampled);
+    access(b.cb, m, kAttach);
+    VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rbi.renderPass = render_pass(VK_FORMAT_R8G8B8A8_UNORM); rbi.framebuffer = framebuffer(m);
+    rbi.renderArea = { { 0, 0 }, { rw, rh } };
+    F.vkCmdBeginRenderPass(b.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    F.vkCmdBindPipeline(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    VkViewport v = { 0.0f, 0.0f, (float)rw, (float)rh, 0.0f, 1.0f };
+    F.vkCmdSetViewport(b.cb, 0, 1, &v);
+    VkRect2D sc = { { 0, 0 }, { rw, rh } };
+    F.vkCmdSetScissor(b.cb, 0, 1, &sc);
+    F.vkCmdSetStencilReference(b.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    F.vkCmdSetDepthBias(b.cb, 0.0f, 0.0f, 0.0f);
+    const float bc[4] = { 0, 0, 0, 0 };
+    F.vkCmdSetBlendConstants(b.cb, bc);
+    F.vkCmdBindDescriptorSets(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pl, 0, 1, &set, 0, nullptr);
+    F.vkCmdBindVertexBuffers(b.cb, 0, 1, &b.up.b, &o);
+    F.vkCmdDraw(b.cb, 3, 1, 0, 0);
+    F.vkCmdEndRenderPass(b.cb);
+    mark(b, kSectDraw);
+    m->written = 1;
+    stats().n_present_scaled++;
+    return m;
+}
+
 void present_native(const Rec* r)
 {
     frame_builds_end();   // M9.2d
@@ -6382,7 +6531,16 @@ void present_native(const Rec* r)
     const uint32_t fgw = t ? (r->flip_w < t->gw ? r->flip_w : t->gw) : 0, fgh = t ? (r->flip_h < t->gh ? r->flip_h : t->gh) : 0;
     const uint32_t fnw = t ? (spos(fgw, t->sc) < t->w ? spos(fgw, t->sc) : t->w) : 0;
     const uint32_t fnh = t ? (spos(fgh, t->sc) < t->h ? spos(fgh, t->sc) : t->h) : 0;
-    if (t && t->written && !rsx_vk_bridge_present_prepare_sized(&target, fnw, fnh, &tw, &th)) {
+    // beta.7 G3: the frame at the output's letterboxed size (a window's, or the tests' stand-in), scaled by us
+    uint32_t ow = 0, oh = 0, rw = fnw, rh = fnh;
+    rsx_vk_bridge_output_size(&ow, &oh);
+    if (!ow || !oh) {
+        static uint32_t tow = ~0u, toh = 0;
+        if (tow == ~0u) { tow = 0; const char* e = getenv("DOTHEROES_PRESENT_TEST_OUTPUT"); if (e) sscanf(e, "%ux%u", &tow, &toh); }
+        ow = tow; oh = toh;
+    }
+    if (t && fnw && fnh && ow >= 16 && oh >= 16) present_rect(fgw ? fgw : fnw, fgh ? fgh : fnh, ow, oh, &rw, &rh);
+    if (t && t->written && !rsx_vk_bridge_present_prepare_sized(&target, rw, rh, &tw, &th)) {
         Batch& b = batch(r->frame);
         wait_for(b, r);
         access(b.cb, t, kCopySrc);
@@ -6398,8 +6556,21 @@ void present_native(const Rec* r)
         bl.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
         bl.dstOffsets[1] = { (int32_t)tw, (int32_t)th, 1 };
         const bool same = bl.srcOffsets[1].x == (int32_t)tw && bl.srcOffsets[1].y == (int32_t)th;
-        F.vkCmdBlitImage(b.cb, t->img, layout_of(t), target, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
-                         same ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+        // beta.7 G3: scaled by the pass when it is down (always) or sharp up; a blit otherwise (smooth up: as before)
+        const bool down = tw < fnw || th < fnh;
+        Img* scaled = !same && !present_filter_blit() && (down || scaling_now() == 1)
+            ? present_scale(b, t, fnw, fnh, tw, th, down) : nullptr;
+        if (scaled) {
+            access(b.cb, scaled, kCopySrc);
+            VkImageCopy cp = {};
+            cp.srcSubresource = cp.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            cp.extent = { tw, th, 1 };
+            F.vkCmdCopyImage(b.cb, scaled->img, layout_of(scaled), target, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+        } else {
+            access(b.cb, t, kCopySrc);
+            F.vkCmdBlitImage(b.cb, t->img, layout_of(t), target, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
+                             same ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+        }
         ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; ib.dstAccessMask = 0;
         F.vkCmdPipelineBarrier(b.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
         mark(b, kSectOther);
@@ -7310,4 +7481,10 @@ void passtime_report(FILE* f)
 extern "C" void dotheroes_set_dof_strength(int pct)
 {
     ppfx::s_dof.store(pct < 0 ? 0 : pct > 100 ? 100 : pct, std::memory_order_relaxed);
+}
+
+// beta.7 G3: the scaling below the output's size, live (the in-game menu): 0 smooth, 1 sharp
+extern "C" void dotheroes_set_scaling(int sharp)
+{
+    ppfx::s_scaling.store(sharp ? 1 : 0, std::memory_order_relaxed);
 }
