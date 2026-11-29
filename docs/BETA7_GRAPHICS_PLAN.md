@@ -1,0 +1,246 @@
+# beta.7 graphics: investigation and proposed plan (M13, for the owner's review)
+
+Status: **planning only.** Nothing here is implemented; nothing is merged. Branch `beta7-graphics` (from main
+9583c13, beta.6 = tag v0.2.0-beta.6 untouched). The gameplay timing audit is the Linux instance's (`beta7-timing`).
+
+Labels: **[M]** measured here, **[C]** read in the code (file:line), **[D]** from the project's documents, **[S]**
+external source, **[E]** estimate, **[H]** hypothesis still to be confirmed. Earlier research this builds on:
+docs/M13_PLAN.md on the local branch `m13-graphics-research` (HDR, ambient occlusion, ray tracing; not pushed).
+
+The owner's priorities: depth of field (#18), high-resolution correctness (#19), anti-aliasing and anisotropic
+filtering first; ambient occlusion, shadows, sharpening and scaling after, depending on what the investigation
+finds; HDR preparation only (HDR itself is beta.8). Not every item needs to ship in beta.7.
+
+## 1. The renderer today (what matters for beta.7)
+
+- **The frame** [D, C] (docs/M13_PLAN.md 1.1; docs/NATIVE_R2.md): a shadow map (1024x1024), planar reflections, the
+  scene (forward shading into an FP16 target with D24S8 depth; no G-buffer, no normals, no motion vectors), then PPFX,
+  the game's own post-processing: 47 one-draw passes a frame (bright pass, bloom, glare, star, depth of field), then
+  a final composite into the 8-bit display buffer, then the HUD and 2D drawn into that buffer, then the present.
+- **Depth of field** [D, C]: the scene's shaders write a per-pixel depth-of-field factor into the scene's alpha
+  (docs/M92_SHADER_PLAN.md:416, key bit K61). PPFX reduces the scene to 640x360 and 320x180 copies, blurs them
+  (the blur width a constant the CPU patches each frame, the "blur strength" of docs/NATIVE_R2.md:105), and a
+  **feedback composite** draws the blurred copy back into the scene target at full size while sampling a snapshot of
+  it (docs/NATIVE_R2.md:32; the snapshot `s_snap`, ppfx_render.cpp:1085, 3874-3882). Which passes feed only the
+  depth of field, and which also feed bloom, is not yet mapped [H].
+- **The rendering resolution** (M11.2f) [C] (ppfx_render.cpp:1090-1120): every local render target is made at the
+  player's scale of 1280x720, **except the post-effects' reduced copies** (smaller than the frame and of its shape,
+  640x360 down to 20x12), which stay at the game's size because "their taps sit at the game's texel offsets"; the
+  game's own numbers (viewport transform, texel offsets) stay in 720p units. `DOTHEROES_RES_SCALE_CHAIN=1` scales
+  the reduced copies too (a comparison switch).
+- **The present** [C] (ppfx_render.cpp:6158-6165; ps3recomp rsx_vulkan_backend.c:2980-3083, 2435): the display
+  buffer is blitted into the frame image, then into a B8G8R8A8 swapchain image with a *linear blit*, letterboxed.
+  The swapchain is TRANSFER_DST only. Our overlays are CPU-composed 8-bit copies on top.
+- **Samplers** [C] (ppfx_render.cpp:855-912): the game's filters and wrap modes map to Vulkan; a developer switch
+  (`DOTHEROES_PPFX_ANISO=1`) applies the game's own anisotropy ratios to linear-minified units; the device feature
+  `samplerAnisotropy` is enabled when present (ps3recomp patch 0129). No MSAA anywhere (sample count 1).
+- **Vulkan baseline** [D]: core 1.0, device extension `VK_KHR_swapchain` only; the game's programs translated to
+  SPIR-V on the player's machine; our own built-in shaders compiled offline (`.spv.h`). Pipelines are keyed by
+  target and depth format, not size, so the rendering resolution needs no new pipelines.
+- **Settings** [D]: config/dotheroes.cfg (schema config/settings_schema.json), written by the launcher through the
+  worker; the in-game menu applies display settings live. A new setting touches six places (the schema, the
+  launcher's tab and maps, apply_pc_settings, the in-game menu, the settings and nav tests).
+
+## 2. Issue #19: depth-of-field artifacts above 720p -- reproduced offscreen
+
+**Method (no 4K display needed)** [M]: the installed beta.6 game (v1.01 active), offscreen, rendering at 1280x720,
+1920x1080, 2560x1440 and 3840x2160 with full-size frame dumps (`DOTHEROES_RENDER_RES`, `SHOT_FULL=1`,
+`PS3RECOMP_VK_DUMP_EVERY=1`): the castle front from a fixed save, 12 consecutive frames standing (the game's own
+animation moving), 6 after short walks. Frames inspected as 1:1 crops at their native size; nothing judged on a
+downscaled picture. Tools (local, to become tests): build/b7g/dof_repro.drive, dof_analyze.py, stripe_metric.py.
+
+**Findings:**
+- **The reporter's own 4K screenshots** [M] (issue #19's two attachments, inspected at 1:1): the blurred grass carries
+  faint diagonal stripes -- a moire pattern, not blur.
+- **Our 4K frames show the same** [M]: in the blurred foreground (static, the ground's voxel grid), faint diagonal
+  and vertical stripes at 3840x2160 that the 720p frame does not have.
+- **A measure for it** [M] (stripe_metric.py: the native frame's fine structure in a static blurred region against
+  the 720p frame of the same scene scaled up smoothly; 1.00 = no more structure than the original's blur):
+
+  | Rendering resolution | Blurred foreground | In-focus centre (real detail, expected to rise) |
+  |---|---|---|
+  | 1920x1080 | 1.10 | 1.69 |
+  | 2560x1440 | 1.10 | 2.26 |
+  | 3840x2160 | **1.25** | 3.30 |
+
+- **The cause** [C, H]: the reduced copies are made at 640x360 from a scene that is now 3x larger in each
+  direction. The game's first downsample takes its taps at 720p texel offsets, designed to average 2x2 pixels of a
+  1280x720 scene; on a 3840x2160 scene the same taps cover 2x2 of every 6x6 pixels -- the rest is skipped, so fine
+  regular detail (the voxel grid, grass) folds into low-frequency stripes, which the blur then spreads and which move
+  as the scene moves (more visible in motion, as reported). The final composite then magnifies the 640x360/320x180
+  blur 6-12x, which is smooth and not the cause [H, to confirm in the A/B below].
+- **Ruled out:** scaling the reduced copies with the scene (`DOTHEROES_RES_SCALE_CHAIN=1`) is not a fix: the game's
+  blur taps stay at 720p offsets, so at 4K the blur is a third as wide and the voxel grid shows through (ratio 2.10
+  at 4K) -- the original look lost [M].
+
+**Proposed fix** [E]: whenever a PPFX pass that draws into a reduced (game-size) copy samples a scaled target, it
+samples a **game-size, area-filtered copy** of that target instead -- made once a frame by a small shader of our own
+(a box filter whose footprint follows the scale: 1.5x, 2x, 3x, any custom size; averaged in the scene's linear FP16).
+The game's blur chain then sees exactly what it sees at 720p (better: an average of all the pixels, not 1 in 9), so
+the blurred regions look as they do at 720p, and the in-focus regions keep the full resolution's sharpness. At
+1280x720 nothing changes (scale 1: no copy, bit-identical frames). Cost [E]: one read of the scaled scene and a
+1280x720 write, about 0.05-0.1 ms at 4K on an RTX 3070, 0.3-0.5 ms at 1080p on a Vega 8 / Steam Deck-class GPU. The
+same fix also stabilises the bloom and glare, which start from the same downsample [H].
+
+**Validation without a 4K display**: offscreen native-resolution captures as above (no DSR/VSR needed; they can be
+an extra check on a player's or the owner's machine if wanted); the stripe measure and a temporal flicker measure on
+animated blurred regions, at 1080p, 1440p, 4K and a custom 5120x2880; 1:1 crops and short frame sequences for the
+owner; then a test build for issue #19's reporter on their 4K system (contact only with the owner's approval).
+
+## 3. Issue #18: a depth-of-field strength setting
+
+- **What the player gets**: Graphics > "Depth of field" 0-200%, 100% the default (the game's look exactly), steps of
+  10%; 0% = off. Saved in dotheroes.cfg (`DOTHEROES_DOF_STRENGTH`), live in the in-game menu (Display & Graphics),
+  left/right on a controller, the keyboard and the mouse in the launcher.
+- **0-100%** [E]: after the feedback composite, a small pass of our own mixes the composite with the snapshot of the
+  sharp scene it was drawn from: `out = sharp + s * (composite - sharp)`. 100% writes nothing extra (bit-identical
+  to today); 0% skips the composite itself, and the passes that only feed it (once the chain's dependencies are
+  mapped: the renderer's hazard tracking already knows each pass's reads and writes), saving their GPU time.
+- **100-200%** [H]: stronger than the original needs the game's own control, not an extrapolated mix (which would
+  overshoot and ring): the per-frame "blur strength" constant the CPU patches into the blur passes (the game raises it
+  itself, e.g. 4.8 to 16.0 in the river fight, docs/NATIVE_R2.md:105-109). Scaling it widens the blur in the game's
+  own way. Stage 1 reads the composite's and the blur's translated programs (locally) to confirm what each constant
+  does before choosing; if it proves unsafe, the range becomes 0-100%.
+- **Risk**: the feedback composite may carry more than the depth of field in some areas (the feedback chain events
+  switch on) [H]. The pass is identified structurally (the PPFX draw into the scene target that samples its own
+  snapshot), checked against every chain variant in the map sweep, and anything else in it is left untouched.
+
+## 4. Anti-aliasing (ranked; the survey in section 11)
+
+The game has no anti-aliasing; at the default ("native") rendering resolution the frame is presented 1:1.
+1. **A shader present stage with a proper downsample** (do first): when the rendering resolution is above the window
+   (supersampling), today's linear blit is not an anti-aliasing filter -- at 1.5:1 its weights alternate unevenly and
+   at 3:1 it takes only the middle pixel of each 3x3 block [C, S]. An area/footprint filter (averaged in linear light)
+   makes the existing rendering-resolution setting real supersampling, the most faithful AA there is (more samples,
+   nothing reinterpreted). The same stage gives **integer / sharp scaling** when the rendering resolution is below the
+   window (e.g. 720p on a 1440p or 4K display: exact pixels, the pixel art crisp). This is also the first step HDR
+   needs (beta.8), so it is not wasted work. Vulkan: COLOR_ATTACHMENT usage on the swapchain is guaranteed [S].
+2. **SMAA 1x, between the PPFX composite and the first HUD draw** (the HUD and text untouched; MIT licence): luma
+   edges compared with depth-predicated edges, so the texels of the pixel art are left alone and block silhouettes
+   are smoothed. Spatial only: no ghosting, no history. **CMAA2** (Apache-2.0) is the challenger in the same place.
+3. **MSAA 4x**: the best fit for voxel silhouettes in theory, but a large change (sample counts in every scene
+   pipeline key and the prepared pipeline lists, resolves before PPFX reads, occlusion counts, alpha-tested cutouts
+   unaffected since the scene's alpha carries the depth-of-field factor). Deferred unless SMAA fails the image tests.
+4. **Dropped**: FXAA (blurrier than SMAA/CMAA2), TAA / SMAA T2x / DLAA / FSR 2-3 (no motion vectors: ghosting and
+   softened texels; DLSS's licence is incompatible with GPL-3.0), FSR 1 (needs anti-aliased input and runs before the
+   UI; here the HUD is already in the image).
+
+## 5. Anisotropic filtering
+
+- **Today** [C]: off; the developer switch applies only the game's own ratios (mostly 1:1). Nearest-filtered units
+  (the pixel art) are already excluded.
+- **Proposed**: Graphics > "Texture filtering": Game default / 2x / 4x / 8x / 16x, applied as max(the game's ratio,
+  the player's) to 3D draws whose minification and magnification are both linear and mipmapped; never to the HUD
+  (display buffer) or nearest-filtered textures; clamped to the device's `maxSamplerAnisotropy`; hidden without
+  `samplerAnisotropy`. Samplers are made on demand, so a change is live and needs no pipelines.
+- **First**: a sampler census across the reference scenes and the map sweep (how many on-screen textures are
+  linear-mipmapped at all). If almost none are, the setting has nothing to improve and is dropped.
+
+## 6. Ambient occlusion and shadows (after the priorities)
+
+- **Ambient occlusion** [D] (M13_PLAN.md 3.8, M13.5): none today. GTAO from the depth buffer alone (normals rebuilt
+  from depth), half resolution, applied before PPFX. It changes the art style (contact shading between blocks), so
+  optional, off by default; cost [E] about 0.3-0.6 ms at 1080p on an RTX 3070, 1.5-3 ms at 720p on a Vega 8 -- too
+  much for the Steam Deck at 60 fps, so a desktop option.
+- **Shadows** [D, C]: real 1024x1024 shadow maps, already scaled with the rendering resolution (sharper at 4K). A
+  "Shadow quality" setting decoupling the map's size from the resolution (e.g. 2048 at 720p) is cheap [E] and
+  low-risk; softer filtering (PCF) changes the look and is optional.
+- Both after #18, #19, AA and AF, and only if the measurements leave room.
+
+## 7. Sharpening and scaling
+
+- **Scaling**: as in 4.1 (integer / sharp scaling below the window; area downsample above it).
+- **Sharpening (CAS)**: not proposed by default -- the image is already crisp at native resolution, and sharpening
+  would halo the HUD text. Considered only if SMAA or the downsample measurably soften the image.
+
+## 8. HDR preparation (implementation is beta.8)
+
+The architecture is in docs/M13_PLAN.md section 2 (HDR10 and scRGB, the SDR-match path, platform notes for Windows,
+Wayland and gamescope). beta.7 contributes the **shader present stage** (4.1), the stage HDR output plugs into, and
+capability reporting (which swapchain formats and colour spaces the device offers), with no visible change.
+
+## 9. Baselines [M] (this PC: RTX 3070, the beta.6 installed game, offscreen, held CPU placement, no frame dumps)
+
+The castle front, 27 s of the run's trace (standing, a walking loop, standing), tests/frame_times.py on the present:
+
+| Rendering resolution | 60 fps limit: fps, median / p95 / p99 / max (ms) | Uncapped: fps, median / p99 (ms) | Native renderer GPU time, ms a frame (whole run, title included; uncapped) |
+|---|---|---|---|
+| 1280x720 | 60.0; 16.7 / 17.5 / 18.5 / 24.7 | 234.7; 4.1 / 7.1 | 0.30 |
+| 1920x1080 | 60.0; 16.7 / 17.4 / 18.4 / 22.1 | 229.3; 4.2 / 7.6 | 0.33 |
+| 2560x1440 | 60.0; 16.7 / 17.2 / 17.9 / 20.4 | 236.1; 4.1 / 6.6 | 0.41 |
+| 3840x2160 | 60.0; 16.7 / 17.3 / 17.9 / 19.4 | 235.4; 4.1 / 6.9 | 0.75 |
+
+- On this PC the frame rate is the same at every resolution: the game's own CPU work limits it, and the GPU has a
+  large margin (0.75 ms at 4K). New GPU work here is cheap; the constraint is the Steam Deck-class GPU: the Linux
+  laptop (Vega 8) at 60 fps is 52% busy at 720p, 65% at 900p and 77% at 1080p [D] (M11_4_PLAN.md section 24), which
+  each stage re-measures.
+- The GPU figures are whole-run averages; G0 adds per-pass timestamps for gameplay-only numbers and the depth of
+  field's own share. Runs: build/b7g/run_perf.sh (DOTHEROES_CPU_PLACE=percore, frame dumps off).
+
+## 10. Staged sequence, acceptance criteria and files
+
+| Stage | What | Acceptance criteria | Size [E] |
+|---|---|---|---|
+| G0 | Local instrumentation only: per-pass GPU timestamps for PPFX; the chain's dependency map (which passes feed the depth of field); a sampler census; the composite's and blur's programs read; the #19 A/B with the area-filtered copy | numbers and maps in this document; no player-visible change | 2-3 days |
+| G1 | #19 fix (area-filtered game-size copy) | blurred-region stripe ratio <= 1.05 at 1080p/1440p/4K/5K (today 1.10-1.25); in-focus ratio unchanged (+-3%); 720p frames bit-identical; flicker in animated blurred regions at 4K within 10% of 720p's; RPCS3 reference scenes pass; GPU cost within the estimate | 2-3 days |
+| G2 | #18 depth-of-field strength 0-100% (then to 200% if G0 confirms the constant) | 100% bit-identical to beta.6; 0% no blur anywhere and the DoF-only passes skipped (GPU time measured); the setting saved, live, reachable by controller (nav tests) at 1280x800 and 1280x720 | 2-3 days |
+| G3 | Shader present stage: area downsample + integer/sharp upscale | native resolution pixel-identical to beta.6; supersampled frames compared with a reference (FLIP/SSIM) better than today's blit; HUD pixels exact at integer scales; overlays unchanged | 3-4 days |
+| G4 | SMAA 1x before the HUD (CMAA2 compared) | edge quality vs a 4x supersampled reference; texel interiors and HUD unchanged; temporal edge flicker measured in a pan; cost within budget on both platforms | 3-5 days |
+| G5 | Anisotropic filtering setting (if the census justifies it) | oblique textures sharper, nearest textures bit-identical; no new pipelines | 1-2 days |
+| G6 | Optional: shadow quality; GTAO (desktop) | owner's look approval; cost measured | each 3-5 days |
+
+Each stage: off by default where it changes the look (G1 is a correctness fix, on), measured at 720p, 1080p, 1440p
+and 4K on Windows and on the Linux laptop (Vega 8), the RPCS3 reference scenes and map sweep passing with every new
+option off, its own tests, and the owner's review before the next.
+
+**Files** (planned; graphics only): port/native/render/ppfx_render.cpp (the area copy, the DoF mix and skip, SMAA,
+the anisotropy override, timestamps); new built-in shaders (port/native/render/shaders/*.glsl and their offline
+`.spv.h`); the present stage as a new ps3recomp patch (patches/ps3recomp/, rsx_vulkan_backend.c); config/
+settings_schema.json; launcher/main.cpp (the Graphics tab); port/overlay.cpp (the in-game menu); tools/worker.py only
+if a setting needs it; tests (new: the DoF image checks and the stripe measure, settings and nav tests extended);
+docs. **Not touched**: the game's timing hooks (port/game_patches.cpp, config/r8_hooks.json and program configs) --
+the Linux audit's.
+
+**Compatibility**: everything stays on core Vulkan 1.0 plus the swapchain; an optional feature (anisotropy) is hidden
+when missing; new GPU work is measured on the Vega 8 laptop as the Steam Deck's stand-in; nothing is required that
+Linux lacks.
+
+## 11. Survey of the anti-aliasing, filtering and scaling options
+
+Researched for this plan (code facts verified in ppfx_render.cpp and the ps3recomp backend; costs from published
+numbers or labelled estimates).
+
+- **Where a pass can run** [C]: PPFX draws and the scene's draws are separate record kinds carried out in order
+  (ppfx_native.h:184, ppfx_render.cpp:6483); the final composite is the PPFX draw into the 8-bit display buffer
+  (ppfx_render.cpp:6899-6900), and the HUD's draws follow it. So a pass can run after the composite and before the
+  HUD. Render targets are single-sample, LOAD/STORE (ppfx_render.cpp:352-386, 987-1036); the alpha test is a
+  `discard` in the translated program (ppfx_render.cpp:1265).
+- **Published costs** [S] (Intel's CMAA2 article, added ms): GTX 1080 at 1080p FXAA 0.11, CMAA2 0.15, SMAA 0.30; at
+  4K 0.37 / 0.38 / 0.98; Vega 64 at 1080p 0.09 / 0.10 / 0.23; Vega M GH at 1080p 0.24 / 0.22 / 0.64. The SMAA paper
+  (GTX 470, 1080p): SMAA 1x 1.02 ms; MSAA 2x 1.57 ms, 4x 2.3 ms.
+- **Estimates for this game** [E]: SMAA 1x about 0.15-0.2 ms at 1080p and 0.5-0.65 ms at 4K on an RTX 3070; about
+  0.6-1.0 ms at 720p and 1.2-2.0 ms at 1080p on a Vega 8 / Steam Deck-class GPU (the Linux laptop is about 8.7 ms
+  busy at 720p and 12.8 ms at 1080p of a 16.7 ms frame at 60 fps [D]). CMAA2 about half of SMAA. Supersampling via
+  the rendering resolution: on the Vega 8 about 3.6 ms per extra million pixels (1080p for a 720p window fits; 1440p
+  does not); on the RTX 3070 1.5 ms at 1440p, 3-4 ms at 4K.
+- **The present's blit** [C, S]: one bilinear sample per output pixel: a true 2x2 average only at exactly 2:1; uneven
+  at 1.5:1; the middle pixel only at 3:1; averaged in gamma 2.2 (the display buffer's encoding). Hence 4.1.
+- **Licences** [S]: SMAA MIT; CMAA2 Apache-2.0 (GPL-3.0-compatible; its repository archived, compute only, no Vulkan
+  port); FXAA 3.11 BSD-3; FSR 1 and CAS MIT; DLSS's licence forbids open-source distribution.
+- **Anisotropy** [C, S]: eligible units are linear-minified (ppfx_render.cpp:885); the ratio is in the sampler key
+  (:898); `maxSamplerAnisotropy` is not read today (to clamp); how a driver filters magnification with anisotropy on
+  is up to it, so a min-linear/mag-nearest texture is excluded too.
+- **Not suitable**: TAA, SMAA T2x (blends 50/50 without velocity: ghosting while the camera follows the hero), FSR 2/3
+  (motion vectors for every object, reactive masks for 819 blended techniques that write no depth), FSR 1 (needs
+  anti-aliased input, before the UI), FXAA (soft).
+- Sources: the SMAA paper and SMAA.hlsl (iryoku.com/smaa; github.com/iryoku/smaa); Intel CMAA 2.0 article
+  (intel.com, "conservative-morphological-anti-aliasing-20"); github.com/GameTechDev/CMAA2; gpuopen.com
+  FidelityFX Super Resolution 1 and its SDK manual; github.com/GPUOpen-Effects/FidelityFX-FSR, -CAS, -FSR2; NVIDIA
+  DLSS LICENSE.txt; GL_EXT_texture_filter_anisotropic; gnu.org license list (Apache-2.0 and GPLv3).
+
+## 12. Decisions for the owner
+
+1. Approve stages G0-G2 (#19 and #18) to start, and G3-G5 in order after their reviews.
+2. The depth-of-field range: 0-100% now, 100-200% only if the game's blur-strength constant proves safe (G0)?
+3. Contacting issue #19's reporter with a test build once G1 passes.
+4. Ambient occlusion and shadow quality: optional extras for beta.7 only if time allows, or beta.8?
