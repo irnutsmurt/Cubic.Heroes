@@ -570,6 +570,7 @@ struct Stats {
     std::atomic<uint64_t> r7_flush_tex{0}, r7_flush_tex_bytes{0}, cc_flush_taken_changed{0};
 };
 Stats& stats();
+void passtime_report(FILE* f);   // beta.7 G0 (ppfx_render.cpp)
 void report_add(const char* line);   // a line in the next report (diagnostics)
 // R7's capture check: a record's guest inputs (vertex ranges, the index
 // buffer, the textures no record drew), one hash a range; `what` names each

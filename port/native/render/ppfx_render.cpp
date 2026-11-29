@@ -314,6 +314,7 @@ struct Img {
     VkFramebuffer fb = VK_NULL_HANDLE;
     std::unordered_map<uint64_t, VkImageView> views;   // (remap, format byte) -> a view with that crossbar
     uint32_t written = 0;                              // records have written it (or a handoff filled it)
+    uint32_t wgen = 0;                                 // beta.7 G0: bumped by every write (an area copy's freshness)
     // R7's target watch (DOTHEROES_R7_TARGET_WATCH=1, development): the
     // guest range of a local-memory target and the write-watch poll after
     // its last native write -- a CPU write there since means the guest's
@@ -458,6 +459,7 @@ void barrier_all(VkCommandBuffer cb)
 enum Use { kAttach, kSampled, kCopySrc, kCopyDst, kDepthAttach };
 void access(VkCommandBuffer cb, Img* o, Use use)
 {
+    if (use == kAttach || use == kCopyDst || use == kDepthAttach) o->wgen++;   // beta.7 G0
     if (s_full) {
         if (o->layout != VK_IMAGE_LAYOUT_GENERAL) {
             VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
@@ -600,6 +602,8 @@ void mark(Batch& b, Sect s)
     b.sect.push_back(s);
 }
 
+int pt_on();                                                    // beta.7 G0 (below)
+void pt_account(uint32_t frame, uint8_t sect, uint64_t d);
 uint64_t s_occ_val[1u << 16];   // R6: occlusion results by global number (mod 2^16), read at completion
 bool s_occ_open = false;        // R6: a query begun for the draw being recorded
 void retire(Batch& b)
@@ -632,7 +636,9 @@ void retire(Batch& b)
             st.gpu_ns += (uint64_t)((double)(ts[b.nq - 1] - ts[0]) * s_ts_period);
             for (uint32_t i = 1; i < b.nq; i++) {
                 const uint64_t d = (uint64_t)((double)(ts[i] - ts[i - 1]) * s_ts_period);
-                switch (b.sect[i - 1]) {
+                const uint8_t sk = (uint8_t)b.sect[i - 1];
+                if (pt_on()) pt_account(b.frame, sk, d);   // beta.7 G0: a PPFX pass's own section is 16 + its place
+                switch (sk >= 16 ? kSectDraw : b.sect[i - 1]) {
                 case kSectDraw: st.gpu_draw_ns += d; break;
                 case kSectCopy: st.gpu_copy_ns += d; break;
                 case kSectReadback: st.gpu_readback_ns += d; break;
@@ -3772,9 +3778,111 @@ void occ_begin(Batch& b, const Rec* r, float scale = 1.0f);   // R6: a counted d
 void occ_end(Batch& b);
 void asp_describe_line(const Rec* r);
 static bool skip_fp(uint64_t hash);
+// ---- beta.7 G0 (development; docs/BETA7_GRAPHICS_PLAN.md) ------------------------------------------------------
+// DOTHEROES_PPFX_PASSTIME=1: while a file passtime.on is in the working directory (a drive's `touch`), every PPFX
+// draw's GPU time is kept by its place in its frame (pass 0, 1, ...), and the frame's other GPU work beside it; the
+// 30th measured frame is described pass by pass -- its target, and the source of every texture it samples. Written
+// in the report (passtime / passmap lines). Gameplay only: frames before the trigger are never counted.
+// DOTHEROES_DOF_AREA=1 (issue #19's A/B): a PPFX draw into a target at the game's size (a post-effect's reduced copy)
+// that samples a target drawn at a larger scale samples an area-filtered copy of it at the game's size instead:
+// halving blits (each an exact 2x2 average) while the image is at least twice the game's size, then one linear blit
+// to the game's size (every pixel read). Every channel is averaged, the alpha (the depth-of-field factor) included.
+int pt_on()
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DOTHEROES_PPFX_PASSTIME"); on = e && *e == '1'; }
+    return on;
+}
+int area_on()
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("DOTHEROES_DOF_AREA");
+        on = e && *e == '1';
+        if (on) fprintf(stderr, "[ppfx] DOTHEROES_DOF_AREA: reduced copies read a scaled target through an area-filtered copy\n");
+    }
+    return on;
+}
+constexpr int kPtMax = 80;
+struct PtPass { uint64_t n = 0, ns = 0; std::string desc; };
+std::mutex s_pt_lock;
+PtPass s_pt[kPtMax];
+std::set<uint32_t> s_pt_frames;          // the frames measured
+uint32_t s_pt_frame = ~0u, s_pt_idx = 0, s_pt_nmeasured = 0;
+bool s_pt_measuring = false;
+uint64_t s_pt_other[4] = {};             // the measured frames' other sections: draws (scene, HUD), copies, readbacks, other
+uint64_t s_pt_total = 0;
+std::string s_pt_map;                    // the described frame
+int pt_pass(const Rec* r)
+{
+    if (!pt_on()) return -1;
+    if (r->frame != s_pt_frame) {
+        s_pt_frame = r->frame; s_pt_idx = 0;
+        FILE* f = fopen("passtime.on", "rb");
+        s_pt_measuring = f != nullptr;
+        if (f) fclose(f);
+        if (s_pt_measuring) { std::lock_guard<std::mutex> g(s_pt_lock); s_pt_frames.insert(r->frame); s_pt_nmeasured++; }
+    }
+    const int i = (int)s_pt_idx++;
+    return s_pt_measuring && i < kPtMax ? i : -1;
+}
+bool pt_describing() { return s_pt_measuring && s_pt_nmeasured == 30; }
+void pt_account(uint32_t frame, uint8_t sect, uint64_t d)
+{
+    std::lock_guard<std::mutex> g(s_pt_lock);
+    if (!s_pt_frames.count(frame)) return;
+    s_pt_total += d;
+    if (sect >= 16) { s_pt[sect - 16].n++; s_pt[sect - 16].ns += d; }
+    else s_pt_other[sect < 4 ? sect : 3] += d;
+}
+std::string img_desc(const Img* o)
+{
+    char t[160];
+    snprintf(t, sizeof t, "%ux%u (game %ux%u, scale %.2f, format %d)", o->w, o->h, o->gw, o->gh, o->sc, (int)o->fmt);
+    return t;
+}
+struct AreaCopy { std::vector<Img*> steps; uint32_t wgen = ~0u; };
+std::unordered_map<Img*, AreaCopy> s_area;
+uint64_t s_area_made = 0;
+Img* area_copy(Batch& b, Img* src)
+{
+    AreaCopy& a = s_area[src];
+    if (a.wgen == src->wgen && !a.steps.empty()) return a.steps.back();
+    std::vector<std::pair<uint32_t, uint32_t>> sz;
+    uint32_t w = src->w, h = src->h;
+    while (w >= 2 * src->gw && h >= 2 * src->gh) { w /= 2; h /= 2; sz.push_back({ w, h }); }
+    if (w != src->gw || h != src->gh) sz.push_back({ src->gw, src->gh });
+    if (sz.empty()) return src;
+    while (a.steps.size() > sz.size()) { s_retired.push_back(a.steps.back()); a.steps.pop_back(); }
+    for (size_t i = 0; i < sz.size(); i++) {
+        if (i < a.steps.size() && a.steps[i]->fmt == src->fmt && a.steps[i]->w == sz[i].first && a.steps[i]->h == sz[i].second)
+            continue;
+        Img* o = make_image(src->fmt, sz[i].first, sz[i].second, 1, src->bpp, false);
+        if (!o) return src;
+        o->gw = src->gw; o->gh = src->gh; o->sc = 1.0f; o->written = 1;
+        if (i < a.steps.size()) { s_retired.push_back(a.steps[i]); a.steps[i] = o; } else a.steps.push_back(o);
+    }
+    Img* from = src;
+    for (Img* to : a.steps) {
+        access(b.cb, from, kCopySrc);
+        access(b.cb, to, kCopyDst);
+        VkImageBlit bl = {};
+        bl.srcSubresource = bl.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        bl.srcOffsets[1] = { (int32_t)from->w, (int32_t)from->h, 1 };
+        bl.dstOffsets[1] = { (int32_t)to->w, (int32_t)to->h, 1 };
+        F.vkCmdBlitImage(b.cb, from->img, layout_of(from), to->img, layout_of(to), 1, &bl, VK_FILTER_LINEAR);
+        from = to;
+    }
+    mark(b, kSectCopy);
+    a.wgen = src->wgen;
+    s_area_made++;
+    return a.steps.back();
+}
+
 void draw(const Rec* r)
 {
     Batch& b = batch(r->frame);
+    const int pti = pt_pass(r);   // beta.7 G0
     wait_for(b, r);
     if (!s_bfull_redo) asp_describe_line(r);   // the post-effects path's draws, in the same description (a "ppfx" line)
     if (r->naclear && !s_bfull_redo) asp_clears(b, r);   // R6: the clears made before it (the game's, asp's)
@@ -3858,6 +3966,7 @@ void draw(const Rec* r)
     VkDescriptorImageInfo ii[16], si[16];
     const uint32_t sampled = rsx_fp_texture_units(r->fp->bytes.data(), (uint32_t)r->fp->bytes.size());
     Img* srcs[16] = {};
+    std::string pdesc;   // beta.7 G0
     uint32_t disabled_read = 0;   // units the program reads that the game has disabled: the placeholder
     for (uint32_t u = 0; u < 16; u++) if ((sampled >> u & 1) && !st.samp[u].enable) disabled_read |= 1u << u;
     if (disabled_read) { stats().n_disabled_unit_draws++; stats().disabled_units.fetch_or(disabled_read); }
@@ -3865,9 +3974,11 @@ void draw(const Rec* r)
         if (!(sampled >> u & 1) || !st.samp[u].enable) continue;
         const Texture& tx = st.tex[u];
         Img* src = nullptr;
+        bool own = false;   // beta.7 G0: described
         auto it = s_targets.find(akey(tx.location ? 1u : 0u, tx.offset));
         if (it != s_targets.end() && it->second->written) src = it->second;
         if (src && src == t) {
+            own = true;
             // its own target: a copy taken just before the draw
             Img*& snap = s_snap[std::make_tuple(t->fmt, t->w, t->h)];
             if (!snap) snap = make_image(t->fmt, t->w, t->h, 1, t->bpp, false);
@@ -3883,6 +3994,9 @@ void draw(const Rec* r)
             src = snap;
             stats().n_feedback++;
         }
+        // beta.7 G0 (#19's A/B): a reduced copy reads a scaled target through its area-filtered copy
+        bool area = false;
+        if (src && !own && src->sc > 1.0f && t->sc == 1.0f && area_on()) { src = area_copy(b, src); area = true; }
         s_bfull_tex = false;
         if (!src) src = static_texture(b, r, u, tx);
         if (!src && s_bfull_tex && s_bfull_retry) { s_bfull = true; return; }   // B-006: again in the next batch
@@ -3895,6 +4009,25 @@ void draw(const Rec* r)
             return;
         }
         srcs[u] = src;
+        if (pti >= 0 && pt_describing()) {   // beta.7 G0
+            char d[300];
+            snprintf(d, sizeof d, " | u%u %s %u:%08X %s%s", u,
+                     own ? "own (snapshot)" : it != s_targets.end() && it->second->written ? "target" : "static",
+                     tx.location, tx.offset, img_desc(src).c_str(), area ? " (area copy)" : "");
+            pdesc += d;
+        }
+    }
+    if (pti >= 0) {   // beta.7 G0
+        char d[300];
+        snprintf(d, sizeof d, "target %u:%08X %s", sf.color_location[0], sf.color_offset[0], img_desc(t).c_str());
+        std::lock_guard<std::mutex> g(s_pt_lock);
+        if (s_pt[pti].desc.empty()) s_pt[pti].desc = d;
+        if (pt_describing()) {
+            char h[80];
+            snprintf(h, sizeof h, "passmap frame %u pass %d fp %016llX ", r->frame, pti,
+                     (unsigned long long)(r->fp ? r->fp->hash : 0));
+            s_pt_map += std::string(h) + d + pdesc + "\n";
+        }
     }
     // every sampled image in the layout it is read in, after its writes
     for (uint32_t u = 0; u < 16; u++) if (srcs[u]) access(b.cb, srcs[u], kSampled);
@@ -3970,7 +4103,7 @@ void draw(const Rec* r)
     F.vkCmdDrawIndexed(b.cb, n_draw, 1, 0, 0, 0);
     occ_end(b);
     F.vkCmdEndRenderPass(b.cb);
-    mark(b, kSectDraw);
+    mark(b, pti >= 0 ? (Sect)(16 + pti) : kSectDraw);   // beta.7 G0
     t->written = 1;
     b.records++;
     stats().n_draws++;
@@ -7044,5 +7177,27 @@ void render_resolution_now(uint32_t* w, uint32_t* h, int* why)
     if (w) *w = sdim(s_frame_gw, sc);
     if (h) *h = sdim(s_frame_gh, sc);
     if (why) *why = (int)s_res_why.load(std::memory_order_relaxed);
+}
+}  // namespace ppfx
+
+// beta.7 G0: the measured frames' GPU time by PPFX pass, and the described frame (DOTHEROES_PPFX_PASSTIME)
+namespace ppfx {
+void passtime_report(FILE* f)
+{
+    if (!pt_on()) return;
+    std::lock_guard<std::mutex> g(s_pt_lock);
+    const size_t nf = s_pt_frames.size();
+    if (!nf) { fprintf(f, "passtime: no frame measured (no passtime.on)\n"); return; }
+    uint64_t ppfx = 0;
+    for (int i = 0; i < kPtMax; i++) ppfx += s_pt[i].ns;
+    fprintf(f, "passtime frames %zu gpu_us_per_frame %.1f: ppfx %.1f, other draws (scene, HUD) %.1f, copies %.1f, "
+               "readbacks %.1f, other %.1f; area copies made %llu\n", nf, s_pt_total / 1e3 / nf, ppfx / 1e3 / nf,
+            s_pt_other[0] / 1e3 / nf, s_pt_other[1] / 1e3 / nf, s_pt_other[2] / 1e3 / nf, s_pt_other[3] / 1e3 / nf,
+            (unsigned long long)s_area_made);
+    for (int i = 0; i < kPtMax; i++)
+        if (s_pt[i].n)
+            fprintf(f, "passtime pass %d n %llu mean_us %.2f %s\n", i, (unsigned long long)s_pt[i].n,
+                    s_pt[i].ns / 1e3 / s_pt[i].n, s_pt[i].desc.c_str());
+    fputs(s_pt_map.c_str(), f);
 }
 }  // namespace ppfx

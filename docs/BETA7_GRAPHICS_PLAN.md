@@ -244,3 +244,62 @@ numbers or labelled estimates).
 2. The depth-of-field range: 0-100% now, 100-200% only if the game's blur-strength constant proves safe (G0)?
 3. Contacting issue #19's reporter with a test build once G1 passes.
 4. Ambient occlusion and shadow quality: optional extras for beta.7 only if time allows, or beta.8?
+
+## 13. G0 results (2026-11-29; the owner approved G0-G2 at 00:26 UTC)
+
+On a test installation of this branch (v1.01 active; v1.00 built beside it), offscreen, the castle front from a fixed
+save. Development switches added (port/native/render/ppfx_render.cpp; off by default, nothing else changes):
+`DOTHEROES_PPFX_PASSTIME=1` (GPU timestamps per PPFX pass, counted only while the drive's `passtime.on` exists --
+gameplay only -- and one frame's pass map) and `DOTHEROES_DOF_AREA=1` (#19's A/B).
+
+**The chain on the field (47 passes a frame)** [M] (pass map, 4K):
+- pass 0: into the scene target, before the scene (no inputs);
+- **passes 1-9: the depth of field, and nothing else.** Pass 1 reduces the scene to 640x360; passes 2-8 blur it into
+  three levels (640x360, 320x180, 320x180); **pass 9 composites into the scene at full size**, reading a snapshot of
+  the scene (full size) and the three levels. None of passes 1-8's outputs is read after pass 9.
+- pass 10: the composited scene into a second full-size image; pass 11 reduces that to 640x360; passes 12-45: the
+  bloom pyramid (to 80x45), glare and star (one reads a static 64x64 texture); pass 46: the final composite into the
+  display buffer, from pass 10's image and pass 45's.
+- So at 0% strength, passes 1-9 can be skipped and passes 10-46 (bloom, glare, star, the final composite) keep
+  running, from the sharp scene. Other areas' chains (the dungeon's 49 passes, the feedback chain) are mapped in G1
+  before anything is skipped there.
+
+**Gameplay GPU time a frame, RTX 3070** [M] (uncapped, held CPU placement, ~7,000 gameplay frames each):
+
+| | total | PPFX | of it: DoF (1-9) | DoF composite (9) | bloom etc. (10-45) | final (46) | scene + HUD | copies |
+|---|---|---|---|---|---|---|---|---|
+| 1280x720 | 1.17 ms | 0.61 | 0.17 | 0.05 | 0.38 | 0.03 | 0.44 | 0.05 |
+| 1920x1080 | 1.17 | 0.56 | 0.16 | 0.07 | 0.31 | 0.04 | 0.44 | 0.08 |
+| 2560x1440 | 1.38 | 0.65 | 0.22 | 0.12 | 0.32 | 0.06 | 0.50 | 0.13 |
+| 3840x2160 | 2.14 | 0.96 | 0.33 | 0.24 | 0.40 | 0.12 | 0.72 | 0.27 |
+
+(Section 9's whole-run averages, 0.30-0.75 ms, were diluted by the title's frames.)
+
+**#19's A/B: the cause confirmed** [M]. Passes 1 and 11 -- the two reductions of a full-size image -- read the
+area-filtered copy (`area copy` in the pass map), about 2.7 copies a frame (the scene for the DoF, pass 10's image for
+the bloom):
+- **The static blurred foreground, area-reduced to 1280x720 and compared with the 720p frame** (mean absolute
+  difference, 8-bit levels; wide stripes survive the reduction, real fine detail averages out): 1080p 1.69 -> 1.19,
+  1440p 1.46 -> 1.16, 4K 2.32 -> 1.99. The difference images, amplified: **without the copy, wide horizontal bands
+  and streaks; with it, an even fine texture of one-level rounding steps** (build/b7g/g0keep).
+- **The 1:1 crops**: the faint diagonal strokes of the 4K blur are gone; the blur looks like the 720p frame's.
+- **Animated blurred region (water, grass), frame to frame at 4K**: 23.1 -> 18.8 (720p: 20.0); 1440p 24.3 -> 21.0;
+  1080p 23.7 -> 21.9.
+- **In-focus detail unchanged**: the in-focus ratio 1.70 / 2.29 / 3.31 off, 1.70 / 2.29 / 3.29 on.
+- **The edges between in-focus and blurred objects**: unchanged in the measure (1.43 / 1.79 / 2.83 off, 1.42 / 1.79 /
+  2.82 on) and in the 1:1 crops (the trees' silhouettes against the blurred water and stairs identical; only the water
+  behind them calmer). The composite reads the depth-of-field factor's source -- the scene -- at full size (its own
+  snapshot), so the transition stays at full resolution; the reduced levels' alpha is now an average of all the
+  pixels it covers, as the 720p reduction's 2x2 average is, instead of 1 pixel in 9. Which channels each blur pass
+  weights by the alpha is read from the translated programs in G2 (needed for the strength), not needed for G1.
+- **720p untouched**: no copy is ever made at scale 1 (0 in both arms); the static region of the 720p frames is
+  identical with the switch on and off.
+- **Remaining structure** in the stripe measure (1.06 / 1.06 / 1.15 with the copy): no 6- or 12-pixel period (not the
+  levels' bilinear magnification) and a measure floor of ~1.00 -- the composite mixes the sharp full-size scene back in
+  by the factor, so partly blurred areas keep some real 4K detail, as expected.
+- **Cost of the copy as tested (blits)**: +0.10 ms at 1080p, +0.13 at 1440p, +0.40 at 4K on the RTX 3070 (2.7 copies a
+  frame). G1 makes it cheaper: one pass of our own instead of a blit chain if measurements justify it, and only for
+  the reductions.
+
+**Risks found**: none that change the approach. To handle in G1: the other chains (dungeon, feedback), v1.00 and
+v1.01, the cost on the Vega 8 laptop, and a regression test with both arms.

@@ -4427,6 +4427,7 @@ void write_report()
             s.gpu_draw_ns / 1e6, s.gpu_copy_ns / 1e6, s.gpu_readback_ns / 1e6, s.gpu_other_ns / 1e6,
             (unsigned long long)s.n_barriers, (unsigned long long)s.n_barriers_full,
             (unsigned long long)s.n_handoff_copies, (unsigned long long)s.n_snapshot_copies);
+    passtime_report(f);   // beta.7 G0
     fprintf(f, "walker_ms bridge %.1f of which crosscheck %.1f\n", s.bridge_ns / 1e6, s.xcheck_ns / 1e6);
     fprintf(f, "compare differ_in_frames_the_crosscheck_flagged %llu differ_elsewhere %llu\n",
             (unsigned long long)s.cmp_differ_inherited,
