@@ -1,0 +1,22 @@
+# the Texture filtering row on Settings > Graphics by controller (beta.7 G5): 16x anisotropic -> Game default
+# (tests/launcher_dof_setting.py checks what is saved)
+until 200000 PLAY
+wait 30
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+until 20000 Graphics
+expect Graphics
+down
+wait 20
+seek 8000 down 16x anisotropic
+expect 16x anisotropic
+right
+wait 30
+expect Game default
+quit

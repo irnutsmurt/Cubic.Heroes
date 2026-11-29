@@ -479,8 +479,9 @@ struct Stats {
     std::atomic<uint64_t> n_retired{0};   // images replaced at an address (another size or format) and destroyed later
     std::atomic<uint64_t> n_barriers{0}, n_barriers_full{0}, n_handoff_copies{0}, n_snapshot_copies{0};
     std::atomic<uint64_t> n_area_copies{0};   // beta.7 (#19): area-filtered copies of scaled targets made
-    std::atomic<uint64_t> n_dof_skipped{0}, n_dof_mixed{0};
-    std::atomic<uint64_t> n_present_scaled{0};   // beta.7 G3: frames scaled to the output by our pass   // beta.7 (#18): composites skipped (0%), mixed
+    std::atomic<uint64_t> n_dof_skipped{0}, n_dof_mixed{0};   // beta.7 (#18): composites skipped (0%), mixed
+    std::atomic<uint64_t> n_present_scaled{0};   // beta.7 G3: frames scaled to the output by our pass
+    std::atomic<uint64_t> n_aniso_units{0};      // beta.7 G5: texture units bound with the player's anisotropy
     // draws whose fragment program reads a texture unit the game has disabled (the placeholder's
     // value, ppfx_render.cpp), and those units
     std::atomic<uint64_t> n_disabled_unit_draws{0}, disabled_units{0};
@@ -574,6 +575,7 @@ struct Stats {
 };
 Stats& stats();
 void passtime_report(FILE* f);   // beta.7 G0 (ppfx_render.cpp)
+void census_report(FILE* f);     // beta.7 G5 (ppfx_render.cpp)
 void report_add(const char* line);   // a line in the next report (diagnostics)
 // R7's capture check: a record's guest inputs (vertex ranges, the index
 // buffer, the textures no record drew), one hash a range; `what` names each

@@ -1,11 +1,14 @@
 """The Graphics tab's beta.7 settings set in the launcher by controller, and saved: the depth of field's strength
-(issue #18) and the scaling (G3). On an installed game (--install), hidden (--nav-test), at each of --sizes:
+(issue #18), the scaling (G3) and the texture filtering (G5). On an installed game (--install), hidden (--nav-test),
+at each of --sizes:
   - tests/scripts/dof_strength_down.nav: Settings > Graphics, the Depth of field row found by its value (100%), left
     five times -- 50% shown; the installation's settings then hold DOTHEROES_DOF_STRENGTH=50;
   - tests/scripts/dof_strength_up.nav: from 50%, right five times -- 100% shown and saved again;
   - tests/scripts/scaling_sharp.nav and scaling_smooth.nav: the Scaling row (Smooth) to Sharp (whole pixels) and back,
-    DOTHEROES_SCALING saved as sharp, then smooth.
-The installation starts and ends at the defaults (100, smooth); nothing else of it changes.
+    DOTHEROES_SCALING saved as sharp, then smooth;
+  - tests/scripts/texfilter_16.nav and texfilter_game.nav: the Texture filtering row (G5; Game default) right through
+    2x, 4x, 8x to 16x anisotropic, then on round to Game default: DOTHEROES_TEXTURE_FILTERING saved as 16, then game.
+The installation starts and ends at the defaults (100, smooth, game); nothing else of it changes.
 
   py -3 tests/launcher_dof_setting.py --install <Cubic.Heroes> [--launcher <the launcher to test>] [--sizes ...]
 """
@@ -59,7 +62,8 @@ def main():
             fails.append(what)
 
     subprocess.run([worker(install), "--worker", "settings", "--install", install, "--set", f"{KEY}=100", "--set",
-                    "DOTHEROES_SCALING=smooth"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    "DOTHEROES_SCALING=smooth", "--set", "DOTHEROES_TEXTURE_FILTERING=game"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     check(saved(install) in ("", "100"), f"the start: {KEY} at the default ({saved(install) or 'not written'})")
     for size in [s.strip() for s in a.sizes.split(",") if s.strip()]:
         down = nav.run(os.path.join(ROOT, "tests", "scripts", "dof_strength_down.nav"), launcher, install, work,
@@ -70,10 +74,13 @@ def main():
                      a.timeout, size)
         check(up and saved(install) == "100", f"{size}: right five times: 100% shown, {saved(install) or 'nothing'} "
                                               f"saved")
-        for name, want in (("scaling_sharp", "sharp"), ("scaling_smooth", "smooth")):
+        for name, key, want in (("scaling_sharp", "DOTHEROES_SCALING", "sharp"),
+                                ("scaling_smooth", "DOTHEROES_SCALING", "smooth"),
+                                ("texfilter_16", "DOTHEROES_TEXTURE_FILTERING", "16"),
+                                ("texfilter_game", "DOTHEROES_TEXTURE_FILTERING", "game")):
             ok = nav.run(os.path.join(ROOT, "tests", "scripts", name + ".nav"), launcher, install, work, a.timeout, size)
-            got = saved(install, "DOTHEROES_SCALING")
-            check(ok and got == want, f"{size}: Scaling by controller: {want} shown, {got or 'nothing'} saved")
+            got = saved(install, key)
+            check(ok and got == want, f"{size}: {key} by controller: {want} shown, {got or 'nothing'} saved")
     print("launcher dof setting:", "PASS" if not fails else f"FAIL ({len(fails)})", flush=True)
     return 0 if not fails else 1
 

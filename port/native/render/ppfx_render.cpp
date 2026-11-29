@@ -882,13 +882,50 @@ static int aniso_on()
     return on;
 }
 
+// beta.7 G5: Settings > Graphics > Texture filtering (DOTHEROES_TEXTURE_FILTERING: game, 2, 4, 8 or 16; live) -- the
+// player's anisotropy ratio, a floor under the game's own, for the scene's 3D draws' textures that are filtered
+// linearly both ways and mipmapped (asp_draw decides: never the HUD's 2D draws, a render target or a nearest filter).
+// Clamped to the device's maxSamplerAnisotropy; nothing without samplerAnisotropy. Samplers are made on demand and
+// bound through the descriptor sets, so a change is live and makes no pipeline.
+std::atomic<int> s_texfilt{ -1 };
+int texfilt_now()
+{
+    int v = s_texfilt.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = getenv("DOTHEROES_TEXTURE_FILTERING");
+        const int n = e ? atoi(e) : 0;
+        v = n >= 16 ? 16 : n >= 8 ? 8 : n >= 4 ? 4 : n >= 2 ? 2 : 1;
+        s_texfilt.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+uint32_t aniso_max()
+{
+    static uint32_t m = 0;
+    if (!m) {
+        m = 1;
+        if (rsx_vk_aniso_ok()) {
+            VkPhysicalDeviceProperties p;
+            F.GetPhysicalDeviceProperties(D.phys, &p);
+            m = p.limits.maxSamplerAnisotropy >= 16.0f ? 16u :
+                p.limits.maxSamplerAnisotropy >= 1.0f ? (uint32_t)p.limits.maxSamplerAnisotropy : 1u;
+        }
+        fprintf(stderr, "[ppfx] texture filtering: up to %ux on this device%s\n", m,
+                rsx_vk_aniso_ok() ? "" : " (no samplerAnisotropy: the setting has no effect)");
+    }
+    return m;
+}
+
 // A sampler from cellGcmSetTextureFilter's filters and cellGcmSetTextureControl's
 // levels of detail and cellGcmSetTextureAddress's wrap modes (the engine's
-// eng_decode_sampler and the backend's vk_eng_sampler).
-VkSampler sampler(const Sampler& s)
+// eng_decode_sampler and the backend's vk_eng_sampler). floor: beta.7 G5's ratio
+// for the units asp_draw found eligible (1 otherwise).
+VkSampler sampler(const Sampler& s, uint32_t floor = 1)
 {
     static const uint8_t kAniso[8] = { 1, 2, 4, 6, 8, 10, 12, 16 };
-    const uint32_t aniso = aniso_on() && (s.min_filter == 2 || s.min_filter == 4 || s.min_filter == 6) ? kAniso[s.max_aniso & 7] : 1;
+    uint32_t aniso = aniso_on() && (s.min_filter == 2 || s.min_filter == 4 || s.min_filter == 6) ? kAniso[s.max_aniso & 7] : 1;
+    if (floor > aniso) aniso = floor;
+    if (aniso > 1 && aniso > aniso_max()) aniso = aniso_max();
     const uint32_t minf = s.min_filter, magf = s.mag_filter;
     const int min_linear = minf == 2 || minf == 4 || minf == 6, mag_linear = magf == 2;
     const int mip_present = minf >= 3, mip_linear = minf == 5 || minf == 6;
@@ -3858,6 +3895,40 @@ std::string img_desc(const Img* o)
     return t;
 }
 struct AreaCopy { std::vector<Img*> steps; uint32_t wgen = ~0u; };
+// beta.7 G5 (development): the sampler census -- DOTHEROES_PPFX_SAMPLER_CENSUS=1, frames while passtime.on is present
+// (gameplay only). A class: 3D (the draw depth-tests) or 2D; a texture or a render target; the min and mag filters
+// (GCM's codes: min 1 nearest, 2 linear, 3-6 with mipmaps -- 3 nearest/nearest, 4 linear/nearest, 5 nearest/linear,
+// 6 linear/linear; mag 1 nearest, 2 linear); mipmapped (more than one level); the game's anisotropy code.
+// DOTHEROES_PPFX_SAMPLER_CENSUS=2 counts every frame (the map sweep: no trigger file).
+int census_on()
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DOTHEROES_PPFX_SAMPLER_CENSUS"); on = e && *e == '1' ? 1 : e && *e == '2' ? 2 : 0; }
+    return on;
+}
+struct CensusClass { uint64_t units = 0; std::set<uint64_t> tex; };
+std::mutex s_cs_lock;
+std::map<uint32_t, CensusClass> s_cs;
+std::set<uint32_t> s_cs_frames;
+uint32_t s_cs_frame = ~0u;
+bool s_cs_measuring = false;
+void census_count(const Rec* r, bool is3d, bool is_target, const Texture& tx, const Sampler& sm)
+{
+    if (r->frame != s_cs_frame) {
+        s_cs_frame = r->frame;
+        FILE* f = census_on() == 2 ? nullptr : fopen("passtime.on", "rb");
+        s_cs_measuring = census_on() == 2 || f != nullptr;
+        if (f) fclose(f);
+        if (s_cs_measuring) { std::lock_guard<std::mutex> g(s_cs_lock); s_cs_frames.insert(r->frame); }
+    }
+    if (!s_cs_measuring) return;
+    const uint32_t k = (uint32_t)is3d << 20 | (uint32_t)is_target << 19 | (sm.min_filter & 7) << 12 | (sm.mag_filter & 7) << 8 |
+                       (uint32_t)(tx.mipmap > 1) << 4 | (sm.max_aniso & 7);
+    std::lock_guard<std::mutex> g(s_cs_lock);
+    CensusClass& c = s_cs[k];
+    c.units++;
+    c.tex.insert((uint64_t)tx.location << 63 | (uint64_t)tx.offset << 16 | tx.format);
+}
 std::unordered_map<Img*, AreaCopy> s_area;
 uint64_t s_area_made = 0;
 Img* area_copy(Batch& b, Img* src)
@@ -5355,6 +5426,7 @@ void asp_draw(const Rec* r)
     Img* srcs[16] = {};
     VkImageView views[16] = {};
     uint32_t disabled_read = 0;   // units the program reads that the game has disabled: the placeholder
+    uint32_t texunits = 0;        // beta.7 G5: the units bound to textures (not render targets)
     for (uint32_t u = 0; u < 16; u++) if ((sampled >> u & 1) && !st.samp[u].enable) disabled_read |= 1u << u;
     if (disabled_read) { stats().n_disabled_unit_draws++; stats().disabled_units.fetch_or(disabled_read); }
     for (uint32_t u = 0; u < 16; u++) {
@@ -5371,9 +5443,14 @@ void asp_draw(const Rec* r)
             target_watch_check(src, r, tx.offset);
             if (src == t) { unsupported(r, "asp: a draw sampling its own target"); return; }
             views[u] = view_of(src, tx.remap & 0xFFFFu, tx.format);
-        } else if ((src = static_texture(b, r, u, tx)) || (src = guest_texture_live(b, r, tx)))
+        } else if ((src = static_texture(b, r, u, tx)) || (src = guest_texture_live(b, r, tx))) {
             views[u] = view_of(src, tx.remap & 0xFFFFu, tx.format);
+            texunits |= 1u << u;   // beta.7 G5: a texture, not a render target
+        }
         if (!src && s_bfull_tex && s_bfull_retry) { s_bfull = true; return; }   // B-006: again in the next batch
+        if (src && census_on())   // beta.7 G5 (development): the sampler census
+            census_count(r, d != nullptr, (dt != s_depths.end() && src == dt->second) || (ct != s_targets.end() && src == ct->second),
+                         tx, st.samp[u]);
         if (!src) {
             char why[200];
             snprintf(why, sizeof why, "asp: unit %u (format %02X %ux%u mips %u dim %u cube %u) has no source at %u:%08X", u,
@@ -5390,7 +5467,12 @@ void asp_draw(const Rec* r)
         si[u] = { s_dummy_smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
         if (!srcs[u]) continue;
         ii[u].imageView = views[u];
-        si[u].sampler = sampler(st.samp[u]);
+        // beta.7 G5: the player's texture filtering -- a 3D draw (depth-tested), a texture, linear both ways, mipmapped
+        const Sampler& sm = st.samp[u];
+        const uint32_t tf = d && (texunits >> u & 1) && (sm.min_filter == 4 || sm.min_filter == 6) && sm.mag_filter == 2 &&
+                            st.tex[u].mipmap > 1 ? (uint32_t)texfilt_now() : 1u;
+        if (tf > 1) stats().n_aniso_units++;
+        si[u].sampler = sampler(sm, tf);
     }
     const VkDeviceSize o_vc = upload(b, vcb, sizeof vcb), o_pc = upload(b, pcb.data(), pcb.size());
     const VkDeviceSize o_v = vbuf ? vofs : upload(b, verts.data(), verts.size(), 16);
@@ -7477,10 +7559,43 @@ void passtime_report(FILE* f)
 }
 }  // namespace ppfx
 
+// beta.7 G5: the sampler census (DOTHEROES_PPFX_SAMPLER_CENSUS)
+namespace ppfx {
+void census_report(FILE* f)
+{
+    if (!census_on()) return;
+    std::lock_guard<std::mutex> g(s_cs_lock);
+    if (s_cs_frames.empty()) { fprintf(f, "census: no frame counted (no passtime.on)\n"); return; }
+    uint64_t all = 0, all3d = 0, elig = 0;
+    std::set<uint64_t> tex3d, texelig;
+    for (auto& [k, c] : s_cs) {
+        const bool is3d = k >> 20 & 1, tgt = k >> 19 & 1, mip = k >> 4 & 1;
+        const uint32_t minf = k >> 12 & 7, magf = k >> 8 & 7;
+        all += c.units;
+        if (is3d && !tgt) { all3d += c.units; tex3d.insert(c.tex.begin(), c.tex.end()); }
+        if (is3d && !tgt && mip && (minf == 4 || minf == 6) && magf == 2) { elig += c.units; texelig.insert(c.tex.begin(), c.tex.end()); }
+    }
+    fprintf(f, "census frames %zu units %llu; 3D textures: units %llu, distinct %zu; eligible for anisotropy (3D, a texture, "
+               "linear min and mag, mipmapped): units %llu (%.1f%% of 3D), distinct %zu\n", s_cs_frames.size(),
+            (unsigned long long)all, (unsigned long long)all3d, tex3d.size(), (unsigned long long)elig,
+            all3d ? 100.0 * elig / all3d : 0.0, texelig.size());
+    for (auto& [k, c] : s_cs)
+        fprintf(f, "census class %s %s min %u mag %u mips %s aniso %u: units %llu (%.1f a frame), distinct %zu\n",
+                k >> 20 & 1 ? "3D" : "2D", k >> 19 & 1 ? "target" : "texture", k >> 12 & 7, k >> 8 & 7,
+                k >> 4 & 1 ? "yes" : "no", k & 7, (unsigned long long)c.units, (double)c.units / s_cs_frames.size(), c.tex.size());
+}
+}  // namespace ppfx
+
 // beta.7 G2: the depth of field's strength, live (the in-game menu)
 extern "C" void dotheroes_set_dof_strength(int pct)
 {
     ppfx::s_dof.store(pct < 0 ? 0 : pct > 100 ? 100 : pct, std::memory_order_relaxed);
+}
+
+// beta.7 G5: the texture filtering, live (the in-game menu): the anisotropy ratio (0 or 1: the game's own)
+extern "C" void dotheroes_set_texture_filtering(int ratio)
+{
+    ppfx::s_texfilt.store(ratio >= 16 ? 16 : ratio >= 8 ? 8 : ratio >= 4 ? 4 : ratio >= 2 ? 2 : 1, std::memory_order_relaxed);
 }
 
 // beta.7 G3: the scaling below the output's size, live (the in-game menu): 0 smooth, 1 sharp

@@ -1,6 +1,7 @@
 # The depth of field's strength changed live in the in-game menu (beta.7, issue #18): tests/dof_strength_check.py runs
 # it on an installed game. The castle front from a fixed save; three frames at the default (100%); the menu opened
-# (its test input, as a controller drives it: Display & Graphics, Depth of field, left five times), closed, three
+# (its test input, as a controller drives it: Display & Graphics, down to Depth of field -- the fifth row, after
+# Scaling -- left five times), closed, three
 # frames (50%); again to 0%, three frames.
 #! saves build/checkpoints/castle-front
 #! env DOTHEROES_DEV_STATE=1 DOTHEROES_OVERLAY_TEST=1 PS3_VERBOSE=0 SHOT_EVERY=0 DUMP=1 SHOT_FULL=1 PS3RECOMP_VK_DUMP_EVERY=1 DOTHEROES_FPS=30
@@ -17,12 +18,12 @@ sleep 8
 shot s100-0
 shot s100-1
 shot s100-2
-write overlay.input open wait wait down wait a wait wait down down down wait left left left left left wait wait b wait b
+write overlay.input open wait wait down wait a wait wait down down down down wait left left left left left wait wait b wait b
 sleep 5
 shot s50-0
 shot s50-1
 shot s50-2
-write overlay.input open wait wait down wait a wait wait down down down wait left left left left left wait wait b wait b
+write overlay.input open wait wait down wait a wait wait down down down down wait left left left left left wait wait b wait b
 sleep 5
 shot s0-0
 shot s0-1

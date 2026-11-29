@@ -62,6 +62,7 @@ int dotheroes_set_frame_limit(const char* value);   /* main.cpp: 1 when applied 
 int dotheroes_set_render_resolution(const char* value, const char* custom);   /* main.cpp (M11.2f): live */
 void dotheroes_set_dof_strength(int pct) __attribute__((weak));   /* ppfx_render.cpp (beta.7 #18): live */
 void dotheroes_set_scaling(int sharp) __attribute__((weak));   /* ppfx_render.cpp (beta.7 G3): live */
+void dotheroes_set_texture_filtering(int ratio) __attribute__((weak));   /* ppfx_render.cpp (beta.7 G5): live */
 void prompts_set_choice(const char* v);   /* prompts.cpp (M11.2g) */
 void cellPad_set_pad_binding(int game_bit, uint32_t pad_bits) __attribute__((weak));
 int cellPad_set_key_binding(int game_bit, const char* key_name) __attribute__((weak));
@@ -167,7 +168,11 @@ std::vector<Item> page_items(int p)
                  { "DOTHEROES_SCALING", "Scaling", { { "smooth", "Smooth" }, { "sharp", "Sharp (whole pixels)" } }, 1,
                    "smooth" },
                  /* beta.7 (#18): live; 100% the game's own look, 0% none */
-                 { "DOTHEROES_DOF_STRENGTH", "Depth of field", percent(), 1, "100" } };
+                 { "DOTHEROES_DOF_STRENGTH", "Depth of field", percent(), 1, "100" },
+                 /* beta.7 G5: anisotropic filtering of the 3D scene's textures; live */
+                 { "DOTHEROES_TEXTURE_FILTERING", "Texture filtering",
+                   { { "game", "Game default" }, { "2", "2x anisotropic" }, { "4", "4x anisotropic" },
+                     { "8", "8x anisotropic" }, { "16", "16x anisotropic" } }, 1, "game" } };
     case P_AUDIO:
         return { { "DOTHEROES_VOLUME_MASTER", "Master volume", percent(), 1, "100" },
                  { "DOTHEROES_VOLUME_MUSIC", "Music volume", percent(), 1, "100" },
@@ -353,6 +358,11 @@ int apply(const Item& it, const std::string& v)
     if (k == "DOTHEROES_SCALING") {   /* beta.7 G3 */
         if (!dotheroes_set_scaling) return 0;
         dotheroes_set_scaling(v == "sharp");
+        return 1;
+    }
+    if (k == "DOTHEROES_TEXTURE_FILTERING") {   /* beta.7 G5 */
+        if (!dotheroes_set_texture_filtering) return 0;
+        dotheroes_set_texture_filtering(atoi(v.c_str()));   /* game (atoi 0): the game's own */
         return 1;
     }
     if (k == "DOTHEROES_DOF_STRENGTH") {   /* beta.7 (#18) */

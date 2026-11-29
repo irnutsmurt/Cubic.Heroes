@@ -466,3 +466,73 @@ the exact rectangle the backend letterboxes it into (the backend's own rule, mir
   t1-smooth-vs-sharp-hud-3x, t1-grab-1600x1000-letterboxed, t1-after-resize-back.
 
 **G3 is validated** (the owner: "If everything passes, consider G3 validated and continue with G4 ... and G5").
+
+## 17. G5 results: texture filtering (2026-11-29)
+
+**The census first** [M] (`DOTHEROES_PPFX_SAMPLER_CENSUS=1`, development: every scene and HUD draw's sampled units
+classed while `passtime.on` is present; 720p, gameplay only). The question was whether the setting has anything to
+improve.
+
+| Scene | 3D texture units a frame | eligible (linear min and mag, mipmapped) | distinct eligible textures | the game's anisotropy |
+|---|---|---|---|---|
+| The castle front (field, ~1,580 frames) | 491 | 455 (92.6%) | 27 | 1x everywhere |
+| The first temple (~1,530 frames) | 140 | 116 (83.0%) | 24 | 1x everywhere |
+
+- No 3D texture is nearest-filtered: the pixel-art look is the geometry (the blocks), not the texture filter.
+- The rest of the 3D units: linear but not mipmapped (left alone), and render targets (the PPFX inputs, never
+  touched).
+- The HUD's draws (2D: no depth test) use one texture, min nearest and mag linear (excluded).
+
+**The change** (port/native/render/ppfx_render.cpp):
+- Settings > Graphics > **Texture filtering**: Game default (the default: unchanged from beta.6) / 2x / 4x / 8x / 16x
+  anisotropic. Live in the in-game menu too (Display & Graphics, the sixth row).
+- Applied as max(the game's ratio, the player's), only to a 3D draw (depth-tested) sampling a texture (not a render
+  target) whose min and mag filters are both linear and which has mipmaps.
+- Clamped to the device's `maxSamplerAnisotropy`. Without `samplerAnisotropy` it has no effect (a line in the log).
+- Samplers are made on demand and bound through the descriptor sets, so a change makes no pipeline.
+
+**Measured** [M] (RTX 3070; the castle front at 720p; still frames; the reference is 4K at 16x, area-reduced to 720p by
+the present stage):
+
+| Grass band | reference detail | Game default | 4x | 8x | 16x |
+|---|---|---|---|---|---|
+| far (rows 325-400): detail / low-frequency error | 17.6 | 5.0 / 1.88 | 11.1 / 2.11 | 10.9 / 2.09 | 10.9 / 2.07 |
+| mid (400-500) | 7.3 | 2.9 / 1.97 | 4.5 / 2.05 | 4.3 / 2.11 | 4.3 / 2.11 |
+| near (500-590) | 1.9 | 1.7 / 2.00 | 1.7 / 1.56 | 1.7 / 1.59 | 1.7 / 1.59 |
+
+(Detail: the Laplacian's mean magnitude. Low-frequency error: the mean difference from the reference after a radius-3
+blur, where moire or a wrong average shows, in 8-bit levels.)
+- At Game default the far grass is much softer than the supersampled reference (5.0 against 17.6). Anisotropic
+  filtering doubles its detail, toward the reference. The blocks' grid lines stay visible further out.
+- The low-frequency error rises by about 0.2 levels in the far band (a faint moire near the horizon, visible on close
+  inspection). It falls in the near band.
+- 4x already gives the whole gain at this camera; 8x and 16x add nothing measurable here (other camera angles may
+  differ).
+- Not yet measured: shimmer in motion. A faster-changing far pattern is the known trade-off of sharper filtering; it
+  is the player's choice (off by default).
+
+**Cost, RTX 3070, gameplay** [M] (uncapped, held CPU placement, ~7,000 frames each; Game default against 16x):
+
+| | total per frame | of it: scene and HUD draws |
+|---|---|---|
+| 1280x720 | 1.17 -> 1.19 ms (+0.02) | 0.44 -> 0.47 (+0.03) |
+| 1920x1080 | 1.23 -> 1.26 ms (+0.04) | 0.43 -> 0.50 (+0.06) |
+| 2560x1440 | 1.41 -> 1.52 ms (+0.11) | 0.49 -> 0.58 (+0.10) |
+| 3840x2160 | 2.51 -> 2.70 ms (+0.19) | 0.73 -> 0.90 (+0.17) |
+
+The Vega 8 numbers are requested from the Linux instance.
+
+**Tests:**
+- `tests/texture_filtering_check.py` (+ `tests/scripts/texture_filtering_live.drive`), on an installed game,
+  offscreen. The menu takes the setting from Game default to 16x live, as a controller drives it. PASS:
+  - 93,030 units bound with the player's ratio;
+  - the oblique grass's fine structure x1.79;
+  - the HUD's 620 opaque text pixels identical;
+  - 0 pipelines built in play;
+  - 16 saved.
+- `tests/launcher_dof_setting.py` now also takes Texture filtering through 2x/4x/8x to 16x and round to Game default
+  by controller (`tests/scripts/texfilter_16.nav`, `texfilter_game.nav`): PASS at 1280x800 and 1280x720. The launcher's
+  settings_tabs nav test, tests.test_settings_diagnostics (17, 1 skipped) and tests.test_recomplauncher (8) PASS.
+- `tests/scripts/dof_strength_live.drive`: its menu path corrected. G3's Scaling row moved Depth of field to the fifth
+  row, so the drive had been changing Scaling. `tests/dof_strength_check.py` PASS again (100% 1.28, 50% 3.65, 0% 6.92).
+- Images (game-derived, local only): look/g5-tf-game-vs-16x, g5-far-game-above-16x.

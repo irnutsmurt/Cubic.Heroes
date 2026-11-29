@@ -4433,7 +4433,10 @@ void write_report()
             (unsigned long long)s.n_dof_skipped.load(), (unsigned long long)s.n_dof_mixed.load());
     fprintf(f, "native present_scaled %llu (frames scaled to the output by the present stage)\n",
             (unsigned long long)s.n_present_scaled.load());
+    fprintf(f, "native texture_filtering units %llu (3D textures bound with the player's anisotropy)\n",
+            (unsigned long long)s.n_aniso_units.load());
     passtime_report(f);   // beta.7 G0
+    census_report(f);     // beta.7 G5
     fprintf(f, "walker_ms bridge %.1f of which crosscheck %.1f\n", s.bridge_ns / 1e6, s.xcheck_ns / 1e6);
     fprintf(f, "compare differ_in_frames_the_crosscheck_flagged %llu differ_elsewhere %llu\n",
             (unsigned long long)s.cmp_differ_inherited,

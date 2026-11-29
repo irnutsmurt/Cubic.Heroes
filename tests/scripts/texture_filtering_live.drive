@@ -1,0 +1,24 @@
+# Texture filtering changed live in the in-game menu (beta.7 G5): tests/texture_filtering_check.py runs it on an
+# installed game. The castle front from a fixed save; three frames at Game default; the menu opened (its test input, as
+# a controller drives it: Display & Graphics, down to Texture filtering -- the sixth row -- right four times: 2x, 4x,
+# 8x, 16x), closed; three frames at 16x.
+#! saves build/checkpoints/castle-front
+#! env DOTHEROES_DEV_STATE=1 DOTHEROES_OVERLAY_TEST=1 PS3_VERBOSE=0 SHOT_EVERY=0 DUMP=1 SHOT_FULL=1 PS3RECOMP_VK_DUMP_EVERY=1 DOTHEROES_FPS=30
+#! secs 300
+include ../scenarios/common.drive
+
+log TitleMovie 120
+sleep 6
+call continue
+sleep 8
+press CROSS                 # "Change characters?" NO, when a slow first start missed the first
+state life>0 60
+sleep 8
+shot tfgame-0
+shot tfgame-1
+shot tfgame-2
+write overlay.input open wait wait wait wait down wait wait a wait wait wait wait down wait down wait down wait down wait down wait wait right wait right wait right wait right wait wait wait b wait wait b
+sleep 6
+shot tf16-0
+shot tf16-1
+shot tf16-2
