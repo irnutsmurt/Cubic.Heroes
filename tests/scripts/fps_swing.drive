@@ -1,0 +1,103 @@
+# Frame-rate checks (beta.7; tests/fps_swing.py): the hero's sword at the frame rate given. At the castle front, six
+# groups of presses between marks -- the drive's `press` (10 pad reads: 333 ms at 30 fps, 69 at 144), presses held
+# 50, 150, 350 and 1000 ms, then 50 ms taps 0.12 s apart -- and on field 14 three enemies created 2 units south of the
+# hero, each swung at 12 times with his life at 5 (no full-life beam). The hero every 4 ms (DOTHEROES_DEV_PLAYER_LOG:
+# +0x590 the swing's state), the enemies' life (class 0x00FE4500's +0x5B8, DOTHEROES_DEV_FIELD_LOG).
+#   DOTHEROES_FPS=144 DRIVE=tests/scripts/fps_swing.drive ... tests/boot_smoke.py
+#! saves build/checkpoints/castle-front
+#! env DOTHEROES_DEVELOPER_MODE=1 DOTHEROES_NATIVE_CD=1 DOTHEROES_NATIVE_SOLVER=1,2,4,5,6 GCM_WRAP_LAP=1
+#! env DOTHEROES_PRESENT_ONCE=1 DOTHEROES_DEV_STATE=1 DOTHEROES_DEV_KEYS=1 DOTHEROES_DEV_PLAYER_LOG=1 DOTHEROES_DEV_FIELD_LOG=FE4500:5B8
+#! env DIAG_FRAMES=frames.log PS3_VERBOSE=0 SHOT_EVERY=0 DUMP=0
+#! secs 480
+
+include ../scenarios/common.drive
+
+log TitleMovie 120
+sleep 5
+call continue
+state life>0,area==17 90
+sleep 3
+dev nodeath on
+dev invulnerable on
+sleep 2
+touch mark.trigger
+loop 10
+  press CROSS
+  sleep 0.6
+end
+touch mark.trigger
+sleep 1
+touch mark.trigger
+loop 10
+  hold CROSS 0.05
+  sleep 0.6
+end
+touch mark.trigger
+sleep 1
+touch mark.trigger
+loop 10
+  hold CROSS 0.15
+  sleep 0.6
+end
+touch mark.trigger
+sleep 1
+touch mark.trigger
+loop 10
+  hold CROSS 0.35
+  sleep 0.6
+end
+touch mark.trigger
+sleep 1
+touch mark.trigger
+loop 10
+  hold CROSS 1.0
+  sleep 0.6
+end
+touch mark.trigger
+sleep 1
+touch mark.trigger
+loop 20
+  hold CROSS 0.05
+  sleep 0.12
+end
+touch mark.trigger
+sleep 2
+dev life 5
+dev warp Field_14 -gDebug @150
+sleep 3
+dev respawn @150
+sleep 3
+hold DOWN 0.05
+sleep 0.5
+dev spawn BlackKnight 0 -2
+sleep 0.5
+segment explore hit-BlackKnight
+loop 12
+  hold CROSS 0.05
+  sleep 0.6
+end
+endseg
+dev respawn @150
+sleep 3
+hold DOWN 0.05
+sleep 0.5
+dev spawn Golem 0 -2
+sleep 0.5
+segment explore hit-Golem
+loop 12
+  hold CROSS 0.05
+  sleep 0.6
+end
+endseg
+dev respawn @150
+sleep 3
+hold DOWN 0.05
+sleep 0.5
+dev spawn Zombie 0 -2
+sleep 0.5
+segment explore hit-Zombie
+loop 12
+  hold CROSS 0.05
+  sleep 0.6
+end
+endseg
