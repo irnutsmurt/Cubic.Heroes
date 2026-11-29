@@ -337,3 +337,17 @@ size, the copy on and off), on v1.01 and v1.00 [M]:
   whole scaled image (bandwidth), twice a frame (the DoF's and the bloom's). A single-pass shader would save only the
   intermediate step (about a tenth). At the Steam Deck's native resolution the scale is 1: no copy, no cost.
   Linux's Vega 8 cost: requested from the Linux instance.
+- **Linux, Vega 8** (the Linux instance, 2026-11-29 02:56-03:04 UTC; linux/reports/2026-11-29-beta7-g1-gpu-linux.md;
+  c091a8d as a release-configuration v1.00 build, Ryzen 5 5500U integrated Radeon, RADV, Mesa 26.2.7, offscreen,
+  uncapped, gameplay frames only) [M]:
+
+  | | copy off | copy on | cost |
+  |---|---|---|---|
+  | 1280x720 | 8.35 ms | 8.45 ms | none (no copy made; run-to-run variation) |
+  | 1920x1080 | 11.99 ms | 12.95 ms | +0.96 ms (+8 %): copies +1.53, PPFX -0.37 |
+  | 2560x1440 | 17.53 ms | 18.70 ms | +1.17 ms (+6.7 %): copies +2.16, PPFX -1.13 |
+
+  About 9-10 times the RTX 3070's cost: the copy reads every pixel of the scaled frame (memory bandwidth, shared with
+  the CPU on this machine); at 1080p it is already a single step, so a shader of our own would not make it much
+  cheaper. At 1080p the frame stays inside the 60 fps budget (12.9 of 16.7 ms); at 1440p this GPU is over it with
+  or without the copy. At the game's own size (720p, the Steam Deck's native output) nothing is copied.
