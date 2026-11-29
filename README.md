@@ -1,3 +1,11 @@
+## Join the Cubic Heroes Discord!
+
+**[Join us on Discord!](https://discord.gg/ZcafYCYb7A)**
+
+Come hang out with the Cubic Heroes community! Keep up with the latest game updates, get help installing or troubleshooting, share your experiences, or just stop by to hype up the game and chat with fellow players.
+
+Everyone is welcome, whether you're playing on Windows or Linux!
+
 <p align="center">
   <img src="assets/icon.png" width="128" alt="Cubic.Heroes icon">
 </p>
@@ -121,14 +129,6 @@ to the previous version. Coming from beta.2 or beta.3, install the current versi
   [how to recover](docs/TROUBLESHOOTING.md#the-installation-was-copied-game-is-in-the-way).
 
 Every known issue: [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md). What has been tested: [docs/TESTING_STATUS.md](docs/TESTING_STATUS.md).
-
-## Join the Cubic Heroes Discord!
-
-**[Join us on Discord!](https://discord.gg/ZcafYCYb7A)**
-
-Come hang out with the Cubic Heroes community! Keep up with the latest game updates, get help installing or troubleshooting, share your experiences, or just stop by to hype up the game and chat with fellow players.
-
-Everyone is welcome, whether you're playing on Windows or Linux!
 
 **Reporting bugs**: use the [issue forms](https://github.com/irnutsmurt/Cubic.Heroes/issues/new/choose) and attach the
 launcher's **Diagnostics > Export Logs** zip (review it first). **Never attach game files, keys, save files or personal
