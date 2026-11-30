@@ -699,3 +699,15 @@ reference):
   instance.
 - Images (game-derived, kept privately outside the repository): g6/look/cmp-field-hero-720, cmp-field-trees-720,
   f720-diff-s1-s4-x8.
+
+## 20. The branch's acceptance with every new option at its default (2026-11-30, b46d65e)
+
+Run offscreen on this PC (RTX 3070), as the release qualification runs them:
+- **The map sweep** (tests/map_sweep.py; the test installation's v1.00 build and its shader preparation, against the
+  accepted baseline): 166 of 166 maps arrived; no pipeline met unprepared; no translation compiled in play; music on
+  every map. The one draw not rendered is the known B-007 (D_8_2's arrival), as before.
+- **The RPCS3 reference scenes** (tests/rpcs3_reference.py; a development build of b46d65e over the v1.00 lift, D24):
+  the dungeon door, the entry hall, the corridor, the king's close-up and the editor -- all five within the accepted
+  figures.
+- So the branch's defaults (G1's area copy above scale 1, the depth of field at 100%, G3's present stage, the game's
+  own texture filtering, the shadow maps as the rendering resolution makes them) leave the accepted rendering as it was.
