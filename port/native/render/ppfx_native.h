@@ -577,6 +577,7 @@ Stats& stats();
 void passtime_report(FILE* f);   // beta.7 G0 (ppfx_render.cpp)
 void census_report(FILE* f);     // beta.7 G5 (ppfx_render.cpp)
 void shadow_report(FILE* f);     // beta.7 G6 (ppfx_render.cpp)
+void ao_report(FILE* f);         // beta.7 G6b (ppfx_render.cpp)
 void report_add(const char* line);   // a line in the next report (diagnostics)
 // R7's capture check: a record's guest inputs (vertex ranges, the index
 // buffer, the textures no record drew), one hash a range; `what` names each

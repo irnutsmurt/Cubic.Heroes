@@ -4438,6 +4438,7 @@ void write_report()
     passtime_report(f);   // beta.7 G0
     census_report(f);     // beta.7 G5
     shadow_report(f);     // beta.7 G6
+    ao_report(f);         // beta.7 G6b
     fprintf(f, "walker_ms bridge %.1f of which crosscheck %.1f\n", s.bridge_ns / 1e6, s.xcheck_ns / 1e6);
     fprintf(f, "compare differ_in_frames_the_crosscheck_flagged %llu differ_elsewhere %llu\n",
             (unsigned long long)s.cmp_differ_inherited,

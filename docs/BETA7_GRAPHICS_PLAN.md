@@ -744,3 +744,68 @@ Two runs of the reworked check on b46d65e [M]: 43 PASS, 0 FAIL each, the ground'
 | the transition's distance from 720p (at most 0.90) | 0.72 / 1.30 | 0.81 / 1.27 | 1.21 / 1.87 |
 | its four bands, with the copy (without) | 1.15 (1.56), 0.65 (1.36), 0.62 (1.44), 0.45 (0.84) | 1.41 (1.70), 0.71 (1.40), 0.59 (1.20), 0.51 (0.79) | 1.61 (2.42), 1.17 (1.58), 0.98 (1.97), 1.06 (1.53) |
 | the stripes along it (at most 0.90) | 0.20 / 0.39 | 0.25 / 0.35 | 0.24 / 0.59 |
+
+## 22. G6b results: ambient occlusion, a prototype (2026-11-30, experimental; the owner reviews before anything ships)
+
+**What was built** (`DOTHEROES_AO=<strength %>`, read at start; 0, the default, makes, tracks and draws nothing; no
+launcher setting):
+- Once a frame, on the scene's colour target (the frame-size target most of the frame's depth-tested draws went to),
+  right before the first post-effects draw that samples it. The scene is complete then; the depth of field, bloom and
+  the final composite come after, and the HUD after them (never touched).
+- Three passes of ours (HLSL through the existing translator, like G2's and G3's):
+  1. the occlusion from the scene's depth, at half resolution (`DOTHEROES_AO_HALF=0`: full): positions rebuilt from
+     the depth (1/(1-z), proportional to the distance for this game's perspective depth) and a field of view; the
+     normal from the flatter neighbour on each axis (no halo at silhouettes); 12 samples on a spiral within 0.10 of the
+     screen's height, each occluding by its angle above the surface, fading with its distance and its depth
+     difference;
+  2. a depth-aware blur, both directions;
+  3. the scene's RGB multiplied by it, upscaled by depth (the four nearest half-size values weighted by their depth's
+     likeness): the alpha, the game's depth-of-field factor, untouched.
+- **The field of view, measured:** in a voxel world, walls stand at 90 degrees to floors. Rebuilt from the AO pass's
+  own depth at 10-65 degrees, the first temple's walls do at 30 (87% of wall pixels within 5 degrees of 90; 15-42% at
+  every other value); the house agrees (30-35). Outdoors (the castle front, Field_5) no value fits cleanly (trees,
+  water and terrain defeat the floor/wall clustering, and the fields may use another camera): 30 is the default, an
+  approximation outdoors. The radius and bias were chosen from 0.04-0.12 and 0.10-0.25 on four scenes.
+- Development switches: `DOTHEROES_AO_FOV`, `_RADIUS`, `_BIAS`, `_SAMPLES`, `_VIEW=1` (the occlusion alone),
+  `_PAIRS=<n>` (each `touch aopair.on`: the next n frames' scene before and after the occlusion, and its term). Its
+  GPU time is passtime's "ao" section.
+
+**Image** [M] (RTX 3070, 720p; eight scenes -- outdoors the castle front, Field_1's ledges, Field_5's walls and stairs,
+Field_2's trees; indoors the first temple's room, a house with furniture and a villager, a pillared hall, the castle
+hall; the same frame before and after the occlusion, the scene before the post-effects; half resolution):
+
+| | conservative (50%) | strong (150%) |
+|---|---|---|
+| the darkest 1% / 5% of pixels (after/before) | 0.87-0.91 / 0.89-0.94 | 0.62-0.74 / 0.69-0.83 |
+| pixels darkened over 10% | 0.5-6.8% | 12.5-37.3% |
+| pixels darkened over 25% | none | 1.3-10.5% |
+| the textures' detail beyond the darkening | x0.993-1.006 | x0.977-1.017 (Field_1 -2.3%) |
+| residual grain on flat surfaces (of 1) | 0.0013-0.0034 | 0.0039-0.0101 |
+
+- **What it does:** soft contact shading where surfaces meet -- the floor along the walls' and the counter's bases,
+  under the beds, around the pillars' bases and the hero's feet, the walls' feet in the fields; the voxel blocks'
+  seams a little darker at 150%. At the full frame's size the conservative strength is subtle; the strong one is
+  visible in corners and interiors.
+- **Darkening:** at 50% no pixel loses a quarter of its brightness; at 150% up to a tenth of the pixels do (the
+  castle hall, the temple).
+- **Halos:** none seen at 2x. The measure flagged the pillared hall (the background side of silhouettes 1.8x the mean
+  darkening): the crops show the pillars' own lower shafts and the floor at their bases, real contact shading. At
+  150% the castle front's object rims darken (0.095 against a 0.051 mean): the outline tendency of screen-space
+  occlusion, faint at 1x.
+- **Movement** (60 consecutive walking frames each, 150%; the second temporal difference after/before): the castle
+  front x0.971, the temple x0.991 -- no flicker added; the largest change it made to a pixel 55-68 levels.
+- **Half against full resolution** (150%): the same darkening (the darkest 1% within 0.03) and detail; about twice
+  the residual grain (still under 1% of brightness).
+- The 1080p run looks as 720p (the radius is a fraction of the screen's height).
+
+**Cost, RTX 3070, gameplay** [M] (the AO's own GPU time, uncapped, ~7,000-12,000 frames each):
+
+| | 720p | 1080p | 1440p | 4K |
+|---|---|---|---|---|
+| half resolution (the default) | 0.15 ms | 0.22 ms | 0.35 ms | 0.80 ms |
+| full resolution | 0.31 ms | 0.50 ms | 0.95 ms | 2.33 ms |
+
+- With it off, the totals are the baseline (1.17 / 1.22 / 1.41 / 2.47 ms) and no section is recorded.
+- Vega 8: requested from the Linux instance.
+- Images (game-derived, kept privately outside the repository): g6/look/ao-<scene>-sheet-aoh (off, 50%, 150%, the
+  occlusion alone), ao-crop-pillars, ao-crop-castle, ao-crop-hall, aotune-*-grid, aocal-darkening.

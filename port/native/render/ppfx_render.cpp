@@ -546,7 +546,7 @@ const VkDeviceSize kReadbackPoolBytes = 256ull << 20; // free native readback bu
 // What a stretch of a batch's GPU time went to: the time from one timestamp
 // to the next goes to the operation recorded between them (its barriers
 // included).
-enum Sect : uint8_t { kSectDraw = 0, kSectCopy = 1, kSectReadback = 2, kSectOther = 3 };
+enum Sect : uint8_t { kSectDraw = 0, kSectCopy = 1, kSectReadback = 2, kSectOther = 3, kSectAo = 4 };   // kSectAo: beta.7 G6b
 const uint32_t kQueries = 2048;
 
 struct Batch {
@@ -3886,6 +3886,7 @@ PtPass s_pt[kPtMax];
 std::set<uint32_t> s_pt_frames;          // the frames measured
 uint32_t s_pt_frame = ~0u, s_pt_idx = 0, s_pt_nmeasured = 0;
 bool s_pt_measuring = false;
+uint64_t s_pt_ao = 0;                   // beta.7 G6b: the ambient occlusion's passes
 uint64_t s_pt_other[4] = {};             // the measured frames' other sections: draws (scene, HUD), copies, readbacks, other
 uint64_t s_pt_total = 0;
 std::string s_pt_map;                    // the described frame
@@ -3909,6 +3910,7 @@ void pt_account(uint32_t frame, uint8_t sect, uint64_t d)
     if (!s_pt_frames.count(frame)) return;
     s_pt_total += d;
     if (sect >= 16) { s_pt[sect - 16].n++; s_pt[sect - 16].ns += d; }
+    else if (sect == kSectAo) s_pt_ao += d;
     else s_pt_other[sect < 4 ? sect : 3] += d;
 }
 std::string img_desc(const Img* o)
@@ -4048,6 +4050,365 @@ VkPipeline dofmix_pipeline(VkFormat rt)
     return s_dofmix[rt] = p;
 }
 
+// ---- beta.7 G6b (experimental): ambient occlusion (docs/BETA7_GRAPHICS_PLAN.md section 22) -------------------------
+// DOTHEROES_AO=<strength %> (0: off, the default -- nothing made, tracked or drawn). Once a frame, on the scene's
+// colour target (the frame-size target most of the frame's depth-tested draws went to), right before the first
+// post-effects draw that samples it -- the scene complete, its depth of field and bloom still to come, the HUD after:
+//   1. the occlusion, from the scene's depth: view-space positions from the depth (1/(1-z) is proportional to the
+//      distance for this game's perspective depth; DOTHEROES_AO_FOV, the vertical field of view in degrees, sets the
+//      lateral scale -- a wrong value keeps planes planar, so flat ground stays unoccluded), the normal from the
+//      flatter neighbour on each axis (no halo at silhouettes), a spiral of DOTHEROES_AO_SAMPLES samples within
+//      DOTHEROES_AO_RADIUS of the screen's height, each occluding by its angle above the surface, fading with distance;
+//   2. a depth-aware blur, both directions (the samples' rotation noise removed, no bleeding across depth edges);
+//   3. the scene's RGB multiplied by it (blending; the alpha -- the depth of field's factor -- untouched).
+// DOTHEROES_AO_VIEW=1 (development): the occlusion alone in place of the scene, for pictures. DOTHEROES_AO_PAIRS=<n>
+// (development): each `touch aopair.on` in the run directory reads back the next n frames' scene before and after
+// the occlusion (ao_pre_/ao_post_<frame>.ppm).
+// the defaults: the field of view measured indoors (the temple's walls stand at 90 degrees to its floor at 30), the
+// radius and bias chosen from 0.04-0.12 and 0.10-0.25 on four scenes (docs/BETA7_GRAPHICS_PLAN.md section 22)
+struct AoCfg { int on = -1; float strength = 0, radius = 0.10f, fov = 30.0f, bias = 0.15f; int samples = 12, view = 0, half = 1; };
+AoCfg& ao_cfg()
+{
+    static AoCfg c;
+    if (c.on < 0) {
+        const char* e = getenv("DOTHEROES_AO");
+        const int pc = e ? atoi(e) : 0;
+        c.on = pc > 0 ? 1 : 0;
+        c.strength = pc / 100.0f;
+        if ((e = getenv("DOTHEROES_AO_RADIUS")) && atof(e) > 0) c.radius = (float)atof(e);
+        if ((e = getenv("DOTHEROES_AO_FOV")) && atof(e) > 1) c.fov = (float)atof(e);
+        if ((e = getenv("DOTHEROES_AO_BIAS")) && atof(e) >= 0) c.bias = (float)atof(e);
+        if ((e = getenv("DOTHEROES_AO_SAMPLES")) && atoi(e) > 0) c.samples = atoi(e) < 32 ? atoi(e) : 32;
+        if ((e = getenv("DOTHEROES_AO_VIEW"))) c.view = *e == '1';
+        if ((e = getenv("DOTHEROES_AO_HALF"))) c.half = *e != '0';
+        if (c.on)
+            fprintf(stderr, "[ppfx] ambient occlusion (experimental, DOTHEROES_AO): strength %d%%, radius %.3f of the "
+                            "height, fov %.0f, bias %.2f, %d samples, %s resolution%s\n", pc, c.radius, c.fov, c.bias,
+                    c.samples, c.half ? "half" : "full", c.view ? ", the occlusion alone (DOTHEROES_AO_VIEW)" : "");
+    }
+    return c;
+}
+bool ao_on() { return ao_cfg().on > 0; }
+struct AoCand { Img* d = nullptr; uint32_t n = 0; };
+struct AoState {
+    bool tried = false, ok = false;
+    VkPipeline occ = VK_NULL_HANDLE, blur = VK_NULL_HANDLE;
+    std::unordered_map<uint32_t, VkPipeline> comp;   // by the scene target's format
+    VkSampler pt = VK_NULL_HANDLE;
+    Img *a = nullptr, *b = nullptr;
+    uint32_t frame = ~0u, done = ~0u;                // the frame the candidates are of; the frame done
+    std::unordered_map<Img*, AoCand> cand;
+    uint64_t runs = 0, no_scene = 0, frames_seen = 0;
+} s_ao;
+const char* const kAoVs =
+    "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+    "VO main(uint id : SV_VertexID) {\n"
+    "    VO o; float2 p = float2((id << 1) & 2, id & 2);\n"
+    "    o.uv = p; o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0); return o;\n"
+    "}\n";
+// fp_constants[0] = (1/w, 1/h, w, h); [1] = (tan(fovY/2), tan(fovX/2), radius in pixels, strength);
+// [2] = (bias, samples, blur direction, blur step); fp_alpha unused
+const char* const kAoPrefix =
+    "Texture2D    rsx_tex[16] : register(t0);\n"
+    "SamplerState rsx_samp[16] : register(s0);\n"
+    "cbuffer PSConstants : register(b1) { float4 fp_constants[3]; float4 fp_alpha; };\n"
+    "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n";
+const char* const kAoOccPs =
+    "float lin(float z) { return 1.0 / max(1.0 - z, 1e-7); }\n"
+    "float dep(float2 uv) { return rsx_tex[0].SampleLevel(rsx_samp[0], uv, 0).r; }\n"
+    "float3 pos(float2 uv, float L) { float2 n = uv * 2.0 - 1.0;\n"
+    "    return float3(n.x * fp_constants[1].y * L, -n.y * fp_constants[1].x * L, L); }\n"
+    "float3 posat(float2 uv) { return pos(uv, lin(dep(uv))); }\n"
+    "float4 main(VO i) : SV_TARGET0 {\n"
+    "    const float2 px = fp_constants[0].xy;\n"
+    "    const float z = dep(i.uv);\n"
+    "    if (z >= 0.99999) return float4(1.0, 65000.0, 0.0, 1.0);\n"
+    "    const float L = lin(z);\n"
+    "    const float3 P = pos(i.uv, L);\n"
+    "    const float3 pr = posat(i.uv + float2(px.x, 0.0)), pl = posat(i.uv - float2(px.x, 0.0));\n"
+    "    const float3 pd = posat(i.uv + float2(0.0, px.y)), pu = posat(i.uv - float2(0.0, px.y));\n"
+    "    const float3 dx = abs(pr.z - P.z) < abs(P.z - pl.z) ? pr - P : P - pl;\n"
+    "    const float3 dy = abs(pd.z - P.z) < abs(P.z - pu.z) ? pd - P : P - pu;\n"
+    "    float3 n = normalize(cross(dx, dy));\n"
+    "    if (dot(n, P) > 0.0) n = -n;\n"
+    "    const float rpx = fp_constants[1].z;\n"
+    "    const float R = rpx * px.x * 2.0 * fp_constants[1].y * L;\n"
+    "    const float R2 = R * R;\n"
+    "    const float2 pix = i.uv * fp_constants[0].zw;\n"
+    "    const float rot = 6.2831853 * frac(52.9829189 * frac(dot(pix, float2(0.06711056, 0.00583715))));\n"
+    "    const int N = (int)fp_constants[2].y;\n"
+    "    float sum = 0.0;\n"
+    "    for (int k = 0; k < N; k++) {\n"
+    "        const float a = ((float)k + 0.5) / (float)N;\n"
+    "        const float ang = a * 43.982297 + rot;\n"
+    "        const float2 uq = i.uv + float2(cos(ang), sin(ang)) * (a * rpx) * px;\n"
+    "        const float3 v = posat(uq) - P;\n"
+    "        const float vv = dot(v, v);\n"
+    "        const float w = saturate(1.0 - vv / R2) * saturate(2.0 - abs(v.z) / R * 2.0);\n"
+    "        sum += w * max(dot(v, n) * rsqrt(vv + 1e-6 * R2) - fp_constants[2].x, 0.0);\n"
+    "    }\n"
+    "    const float A = saturate(1.0 - fp_constants[1].w * 2.0 * sum / (float)N);\n"
+    "    return float4(A, L, 0.0, 1.0);\n"
+    "}\n";
+const char* const kAoBlurPs =
+    "float4 main(VO i) : SV_TARGET0 {\n"
+    "    const float2 px = fp_constants[0].xy;\n"
+    "    const float2 d = (fp_constants[2].z < 0.5 ? float2(px.x, 0.0) : float2(0.0, px.y)) * fp_constants[2].w;\n"
+    "    const float4 c0 = rsx_tex[0].SampleLevel(rsx_samp[0], i.uv, 0);\n"
+    "    if (c0.g > 60000.0) return c0;\n"
+    "    float s = c0.r * 0.2270270, ws = 0.2270270;\n"
+    "    for (int k = 1; k <= 4; k++) {\n"
+    "        const float g = k == 1 ? 0.1945946 : k == 2 ? 0.1216216 : k == 3 ? 0.0540541 : 0.0162162;\n"
+    "        for (int sg = -1; sg <= 1; sg += 2) {\n"
+    "            const float4 c = rsx_tex[0].SampleLevel(rsx_samp[0], i.uv + d * (float)(k * sg), 0);\n"
+    "            const float w = g * saturate(1.0 - abs(c.g - c0.g) / c0.g * 40.0);\n"
+    "            s += c.r * w; ws += w;\n"
+    "        }\n"
+    "    }\n"
+    "    return float4(s / ws, c0.g, 0.0, 1.0);\n"
+    "}\n";
+const char* const kAoCompPs =
+    "float4 main(VO i) : SV_TARGET0 {\n"
+    "    const float2 hs = fp_constants[0].zw;\n"
+    "    const float z = rsx_tex[1].SampleLevel(rsx_samp[1], i.uv, 0).r;\n"
+    "    if (z >= 0.99999) return float4(1.0, 1.0, 1.0, 1.0);\n"
+    "    const float L0 = 1.0 / max(1.0 - z, 1e-7);\n"
+    "    const float2 t = i.uv * hs - 0.5;\n"
+    "    const float2 f = frac(t);\n"
+    "    const float2 base = (floor(t) + 0.5) / hs;\n"
+    "    float s = 0.0, ws = 0.0;\n"
+    "    for (int k = 0; k < 4; k++) {\n"
+    "        const float ox = (float)(k & 1), oy = (float)(k >> 1);\n"
+    "        const float4 c = rsx_tex[0].SampleLevel(rsx_samp[0], base + float2(ox, oy) / hs, 0);\n"
+    "        const float bw = (ox > 0.5 ? f.x : 1.0 - f.x) * (oy > 0.5 ? f.y : 1.0 - f.y) + 1e-4;\n"
+    "        const float w = bw * saturate(1.0 - abs(c.g - L0) / L0 * 20.0);\n"
+    "        s += c.r * w; ws += w;\n"
+    "    }\n"
+    "    const float a = ws > 1e-5 ? s / ws : rsx_tex[0].SampleLevel(rsx_samp[0], i.uv, 0).r;\n"
+    "    return float4(a, a, a, 1.0);\n"
+    "}\n";
+bool ao_ready()
+{
+    if (s_ao.tried) return s_ao.ok;
+    s_ao.tried = true;
+    VkShaderModule vsm = spirv_module(kAoVs, RSX_SHADER_STAGE_VERTEX);
+    VkShaderModule fo = spirv_module(std::string(kAoPrefix) + kAoOccPs, RSX_SHADER_STAGE_FRAGMENT);
+    VkShaderModule fb = spirv_module(std::string(kAoPrefix) + kAoBlurPs, RSX_SHADER_STAGE_FRAGMENT);
+    PipeState st = {};
+    st.kind = kPipeAsp; st.rt = (uint32_t)VK_FORMAT_R16G16B16A16_SFLOAT; st.df = (uint32_t)VK_FORMAT_UNDEFINED;
+    st.color_mask = 0xFFFFFFFFu;
+    VkSamplerCreateInfo ci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    ci.magFilter = ci.minFilter = VK_FILTER_NEAREST; ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    ci.addressModeU = ci.addressModeV = ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    s_ao.ok = vsm && fo && fb && make_pipeline(st, vsm, fo, &s_ao.occ) == VK_SUCCESS && s_ao.occ &&
+              make_pipeline(st, vsm, fb, &s_ao.blur) == VK_SUCCESS && s_ao.blur &&
+              F.vkCreateSampler(D.device, &ci, nullptr, &s_ao.pt) == VK_SUCCESS;
+    if (!s_ao.ok) report_add("render: ambient occlusion: its passes could not be made -- off");
+    return s_ao.ok;
+}
+VkPipeline ao_comp_pipeline(VkFormat rt)
+{
+    auto it = s_ao.comp.find((uint32_t)rt);
+    if (it != s_ao.comp.end()) return it->second;
+    VkShaderModule vsm = spirv_module(kAoVs, RSX_SHADER_STAGE_VERTEX);
+    VkShaderModule fc = spirv_module(std::string(kAoPrefix) + kAoCompPs, RSX_SHADER_STAGE_FRAGMENT);
+    PipeState st = {};
+    st.kind = kPipeAsp; st.rt = (uint32_t)rt; st.df = (uint32_t)VK_FORMAT_UNDEFINED;
+    st.color_mask = 0x00FFFFFFu;   // RGB: the alpha (the depth of field's factor) kept
+    st.blend = 1;
+    st.blend_sf_rgb = st.blend_sf_a = ao_cfg().view ? 1u : 0x0306u;   // DST_COLOR: the scene times the occlusion
+    st.blend_df_rgb = st.blend_df_a = 0;                              // ZERO
+    st.blend_eq_rgb = st.blend_eq_a = 0x8006;                         // ADD
+    VkPipeline p = VK_NULL_HANDLE;
+    if (!vsm || !fc || make_pipeline(st, vsm, fc, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    if (!p) report_add("render: ambient occlusion: its composite could not be made for a target format -- off there");
+    return s_ao.comp[(uint32_t)rt] = p;
+}
+Img* ao_image(Img*& o, uint32_t w, uint32_t h)
+{
+    if (o && o->w == w && o->h == h) return o;
+    if (o) s_retired.push_back(o);
+    o = make_image(VK_FORMAT_R16G16B16A16_SFLOAT, w, h, 1, 8, true);
+    if (o) { o->gw = w; o->gh = h; }
+    return o;
+}
+// one full-screen pass of ours into dst, sampling src (unit 0; a depth image through its depth view)
+bool ao_pass(Batch& b, VkPipeline p, Img* dst, Img* src, const float (&c)[16], Img* src2 = nullptr)
+{
+    const VkDeviceSize o = upload(b, c, sizeof c);
+    if (o == ~(VkDeviceSize)0 || b.sets >= kSets) return false;
+    VkDescriptorSetAllocateInfo dai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    dai.descriptorPool = b.dp; dai.descriptorSetCount = 1; dai.pSetLayouts = &s_dsl;
+    VkDescriptorSet set;
+    if (F.vkAllocateDescriptorSets(D.device, &dai, &set) != VK_SUCCESS) return false;
+    b.sets++;
+    VkDescriptorImageInfo ii[16], si[16];
+    Img* srcs[16] = {};
+    for (uint32_t u = 0; u < 16; u++) {
+        ii[u] = { VK_NULL_HANDLE, s_dummy->view, sampled_layout() };
+        si[u] = { s_dummy_smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+    }
+    ii[0].imageView = src->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? depth_sample_view(src) : src->view;
+    si[0].sampler = s_ao.pt; srcs[0] = src;
+    if (src2) {
+        ii[1].imageView = src2->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? depth_sample_view(src2) : src2->view;
+        si[1].sampler = s_ao.pt; srcs[1] = src2;
+    }
+    VkDescriptorBufferInfo bi[2] = { { b.up.b, o, sizeof c }, { b.up.b, o, sizeof c } };
+    write_set(set, bi, ii, si, srcs);
+    access(b.cb, src, kSampled);
+    if (src2) access(b.cb, src2, kSampled);
+    access(b.cb, dst, kAttach);
+    VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rbi.renderPass = render_pass(dst->fmt); rbi.framebuffer = framebuffer(dst);
+    rbi.renderArea = { { 0, 0 }, { dst->w, dst->h } };
+    F.vkCmdBeginRenderPass(b.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    F.vkCmdBindPipeline(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    VkViewport v = { 0.0f, 0.0f, (float)dst->w, (float)dst->h, 0.0f, 1.0f };
+    F.vkCmdSetViewport(b.cb, 0, 1, &v);
+    VkRect2D sc = { { 0, 0 }, { dst->w, dst->h } };
+    F.vkCmdSetScissor(b.cb, 0, 1, &sc);
+    F.vkCmdSetStencilReference(b.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    F.vkCmdSetDepthBias(b.cb, 0.0f, 0.0f, 0.0f);
+    const float bc[4] = { 0, 0, 0, 0 };
+    F.vkCmdSetBlendConstants(b.cb, bc);
+    F.vkCmdBindDescriptorSets(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pl, 0, 1, &set, 0, nullptr);
+    F.vkCmdBindVertexBuffers(b.cb, 0, 1, &b.up.b, &o);
+    F.vkCmdDraw(b.cb, 3, 1, 0, 0);
+    F.vkCmdEndRenderPass(b.cb);
+    dst->written = 1;
+    return true;
+}
+int s_ao_pairs = -1, s_ao_left = 0;   // DOTHEROES_AO_PAIRS: frames a trigger arms; the frames still to read
+bool ao_pair_wanted()
+{
+    if (s_ao_pairs < 0) { const char* e = getenv("DOTHEROES_AO_PAIRS"); s_ao_pairs = e ? atoi(e) : 0; }
+    if (s_ao_pairs <= 0) return false;
+    if (!s_ao_left) {   // a new `touch aopair.on` (the run directory): the next n frames, and the trigger consumed
+        FILE* f = fopen("aopair.on", "rb");
+        if (!f) return false;
+        fclose(f);
+        remove("aopair.on");
+        s_ao_left = s_ao_pairs;
+    }
+    s_ao_left--;
+    return true;
+}
+float ao_half(uint16_t h)
+{
+    const uint32_t e = h >> 10 & 31, m = h & 1023;
+    const float v = e == 0 ? m / 16777216.0f : e == 31 ? 65504.0f : ldexpf(1.0f + m / 1024.0f, (int)e - 15);
+    return h & 0x8000 ? -v : v;
+}
+void ao_readback(Batch& b, Img* t, const char* tag)
+{
+    const uint32_t bpp = t->fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u : 4u;
+    const VkDeviceSize bytes = (VkDeviceSize)t->w * t->h * bpp;
+    Buf a = rb_take(bytes);
+    if (!a.b) return;
+    VkBufferImageCopy c = {};
+    c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    c.imageExtent = { t->w, t->h, 1 };
+    access(b.cb, t, kCopySrc);
+    F.vkCmdCopyImageToBuffer(b.cb, t->img, layout_of(t), a.b, 1, &c);
+    const uint32_t w = t->w, h = t->h;
+    const std::string name = std::string("ao_") + tag + "_" + std::to_string(b.frame) + ".ppm";
+    b.done.push_back([a, bytes, w, h, bpp, name] {
+        if (FILE* f = fopen(name.c_str(), "wb")) {
+            fprintf(f, "P6\n%u %u\n255\n", w, h);
+            std::vector<uint8_t> row((size_t)w * 3);
+            for (uint32_t y = 0; y < h; y++) {
+                const uint8_t* p = a.p + (size_t)y * w * bpp;
+                for (uint32_t x = 0; x < w; x++)
+                    for (int k = 0; k < 3; k++) {
+                        if (bpp == 4) { row[x * 3 + k] = p[x * 4 + k]; continue; }
+                        uint16_t hv;
+                        memcpy(&hv, p + x * 8 + k * 2, 2);
+                        const float v = ao_half(hv);
+                        row[x * 3 + k] = (uint8_t)(v <= 0.0f ? 0 : v >= 1.0f ? 255 : (int)(v * 255.0f + 0.5f));
+                    }
+                fwrite(row.data(), 1, row.size(), f);
+            }
+            fclose(f);
+        }
+        std::lock_guard<std::mutex> g(s_cmp_lock);
+        s_rb_pool.insert({ bytes, a });
+    });
+}
+// the occlusion's own image (RGBA16F: the occlusion, the linear depth), raw, as ao_term_<frame>_<w>x<h>.bin
+void ao_readback_term(Batch& b, Img* t)
+{
+    const VkDeviceSize bytes = (VkDeviceSize)t->w * t->h * 8;
+    Buf a = rb_take(bytes);
+    if (!a.b) return;
+    VkBufferImageCopy c = {};
+    c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    c.imageExtent = { t->w, t->h, 1 };
+    access(b.cb, t, kCopySrc);
+    F.vkCmdCopyImageToBuffer(b.cb, t->img, layout_of(t), a.b, 1, &c);
+    const std::string name = "ao_term_" + std::to_string(b.frame) + "_" + std::to_string(t->w) + "x" + std::to_string(t->h) + ".bin";
+    b.done.push_back([a, bytes, name] {
+        if (FILE* f = fopen(name.c_str(), "wb")) { fwrite(a.p, 1, (size_t)bytes, f); fclose(f); }
+        std::lock_guard<std::mutex> g(s_cmp_lock);
+        s_rb_pool.insert({ bytes, a });
+    });
+}
+// the frame's scene: a depth-tested draw into a frame-size colour target with its depth (asp_draw)
+void ao_note(const Rec* r, Img* t, Img* d)
+{
+    if (r->frame != s_ao.frame) { s_ao.frame = r->frame; s_ao.cand.clear(); s_ao.frames_seen++; }
+    if (t->fmt != VK_FORMAT_R8G8B8A8_UNORM && t->fmt != VK_FORMAT_R16G16B16A16_SFLOAT) return;
+    if (t->gw != s_frame_gw || t->gh != s_frame_gh || d->w != t->w || d->h != t->h) return;
+    AoCand& c = s_ao.cand[t];
+    c.d = d; c.n++;
+}
+// before a post-effects draw: the first that samples the frame's scene (its most-drawn candidate) applies the
+// occlusion to it
+void ao_before_ppfx(Batch& b, const Rec* r)
+{
+    if (s_ao.done == r->frame || r->frame != s_ao.frame || s_ao.cand.empty()) return;
+    Img* scene = nullptr; AoCand best;
+    for (auto& kv : s_ao.cand) if (kv.second.n > best.n) { best = kv.second; scene = kv.first; }
+    if (!scene || best.n < 8) return;
+    const State& st = r->st;
+    const uint32_t su = r->fp ? rsx_fp_texture_units(r->fp->bytes.data(), (uint32_t)r->fp->bytes.size()) : 0;
+    bool reads = false;
+    for (uint32_t u = 0; u < 16 && !reads; u++) {
+        if (!(su >> u & 1) || !st.samp[u].enable) continue;
+        auto it = s_targets.find(akey(st.tex[u].location ? 1u : 0u, st.tex[u].offset));
+        reads = it != s_targets.end() && it->second == scene;
+    }
+    if (!reads) return;
+    s_ao.done = r->frame;
+    if (!ao_ready()) return;
+    VkPipeline comp = ao_comp_pipeline(scene->fmt);
+    Img* d = best.d;
+    const uint32_t aw = ao_cfg().half ? (scene->w + 1) / 2 : scene->w, ah = ao_cfg().half ? (scene->h + 1) / 2 : scene->h;
+    if (!comp || !d->written || !ao_image(s_ao.a, aw, ah) || !ao_image(s_ao.b, aw, ah)) {
+        s_ao.no_scene++;
+        return;
+    }
+    const AoCfg& cf = ao_cfg();
+    const float w = (float)scene->w, h = (float)scene->h;
+    const float ty = tanf(cf.fov * 0.5f * 3.14159265f / 180.0f), tx = ty * w / h;
+    float c[16] = { 1.0f / w, 1.0f / h, w, h, ty, tx, cf.radius * h, cf.strength,
+                    cf.bias, (float)cf.samples, 0.0f, h > 720.0f ? h / 720.0f : 1.0f, 0, 0, 0, 0 };
+    const bool pair = ao_pair_wanted();
+    if (pair) ao_readback(b, scene, "pre");
+    mark(b, kSectCopy);
+    bool ok = ao_pass(b, s_ao.occ, s_ao.a, d, c);   // the scene's metrics: its depth's pixels, the radius in them
+    float cb[16];
+    memcpy(cb, c, sizeof cb);
+    cb[0] = 1.0f / aw; cb[1] = 1.0f / ah; cb[2] = (float)aw; cb[3] = (float)ah;   // the occlusion image's
+    cb[11] = ah > 720 ? ah / 720.0f : 1.0f;
+    cb[10] = 0.0f; ok = ok && ao_pass(b, s_ao.blur, s_ao.b, s_ao.a, cb);
+    cb[10] = 1.0f; ok = ok && ao_pass(b, s_ao.blur, s_ao.a, s_ao.b, cb);
+    ok = ok && ao_pass(b, comp, scene, s_ao.a, cb, d);
+    mark(b, kSectAo);
+    (ok ? s_ao.runs : s_ao.no_scene)++;
+    if (pair) { ao_readback(b, scene, "post"); ao_readback_term(b, s_ao.a); }
+}
+
 
 void draw(const Rec* r)
 {
@@ -4072,6 +4433,7 @@ void draw(const Rec* r)
     const uint32_t W = sf.width, H = sf.height;
     if (!W || !H) { unsupported(r, "no clip"); return; }
     apply_handoffs(b, r);
+    if (ao_on()) ao_before_ppfx(b, r);   // beta.7 G6b: the scene complete -- its occlusion, before the post-effects read it
     Img* t = target_image(sf.color_location[0] ? 1u : 0u, sf.color_offset[0], rt, bpp, W, H);
     if (!t) { unsupported(r, "target image"); return; }
     // beta.7 G2: the depth of field's composite -- the draw into the frame's own target that samples it -- skipped
@@ -5207,6 +5569,7 @@ void asp_draw(const Rec* r)
         }
     }
     if (!t && !d) { unsupported(r, "asp: neither a colour nor a depth target"); return; }
+    if (t && d && ra.depth_test && ao_on()) ao_note(r, t, d);   // beta.7 G6b: the frame's scene
     // the vertex layout, the vertices [0, vcount), the indices
     rsx_vertex_layout_plan layout;
     {
@@ -7582,9 +7945,9 @@ void passtime_report(FILE* f)
     uint64_t ppfx = 0;
     for (int i = 0; i < kPtMax; i++) ppfx += s_pt[i].ns;
     fprintf(f, "passtime frames %zu gpu_us_per_frame %.1f: ppfx %.1f, other draws (scene, HUD) %.1f, copies %.1f, "
-               "readbacks %.1f, other %.1f; area copies made %llu\n", nf, s_pt_total / 1e3 / nf, ppfx / 1e3 / nf,
+               "readbacks %.1f, other %.1f, ao %.1f; area copies made %llu\n", nf, s_pt_total / 1e3 / nf, ppfx / 1e3 / nf,
             s_pt_other[0] / 1e3 / nf, s_pt_other[1] / 1e3 / nf, s_pt_other[2] / 1e3 / nf, s_pt_other[3] / 1e3 / nf,
-            (unsigned long long)s_area_made);
+            s_pt_ao / 1e3 / nf, (unsigned long long)s_area_made);
     for (int i = 0; i < kPtMax; i++)
         if (s_pt[i].n)
             fprintf(f, "passtime pass %d n %llu mean_us %.2f %s\n", i, (unsigned long long)s_pt[i].n,
@@ -7595,6 +7958,13 @@ void passtime_report(FILE* f)
 
 // beta.7 G5: the sampler census (DOTHEROES_PPFX_SAMPLER_CENSUS)
 namespace ppfx {
+void ao_report(FILE* f)
+{
+    if (!ao_on()) return;
+    fprintf(f, "native ao %.0f%% (%s resolution): runs %llu, failed %llu\n", ao_cfg().strength * 100.0f,
+            ao_cfg().half ? "half" : "full", (unsigned long long)s_ao.runs, (unsigned long long)s_ao.no_scene);
+}
+
 void shadow_report(FILE* f)
 {
     std::lock_guard<std::mutex> g(s_shadow_lock);
