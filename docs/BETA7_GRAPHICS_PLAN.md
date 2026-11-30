@@ -118,6 +118,7 @@ The game has no anti-aliasing; at the default ("native") rendering resolution th
 2. **SMAA 1x, between the PPFX composite and the first HUD draw** (the HUD and text untouched; MIT licence): luma
    edges compared with depth-predicated edges, so the texels of the pixel art are left alone and block silhouettes
    are smoothed. Spatial only: no ghosting, no history. **CMAA2** (Apache-2.0) is the challenger in the same place.
+   **Outcome (G4, section 18):** both measured, neither kept; supersampling through item 1 is the image-quality path.
 3. **MSAA 4x**: the best fit for voxel silhouettes in theory, but a large change (sample counts in every scene
    pipeline key and the prepared pipeline lists, resolves before PPFX reads, occlusion counts, alpha-tested cutouts
    unaffected since the scene's alpha carries the depth-of-field factor). Deferred unless SMAA fails the image tests.
@@ -185,7 +186,7 @@ The castle front, 27 s of the run's trace (standing, a walking loop, standing), 
 | G1 | #19 fix (area-filtered game-size copy) | blurred-region stripe ratio <= 1.05 at 1080p/1440p/4K/5K (today 1.10-1.25); in-focus ratio unchanged (+-3%); 720p frames bit-identical; flicker in animated blurred regions at 4K within 10% of 720p's; RPCS3 reference scenes pass; GPU cost within the estimate | 2-3 days |
 | G2 | #18 depth-of-field strength 0-100% (then to 200% if G0 confirms the constant) | 100% bit-identical to beta.6; 0% no blur anywhere and the DoF-only passes skipped (GPU time measured); the setting saved, live, reachable by controller (nav tests) at 1280x800 and 1280x720 | 2-3 days |
 | G3 | Shader present stage: area downsample + integer/sharp upscale | native resolution pixel-identical to beta.6; supersampled frames compared with a reference (FLIP/SSIM) better than today's blit; HUD pixels exact at integer scales; overlays unchanged | 3-4 days |
-| G4 | SMAA 1x before the HUD (CMAA2 compared) | edge quality vs a 4x supersampled reference; texel interiors and HUD unchanged; temporal edge flicker measured in a pan; cost within budget on both platforms | 3-5 days |
+| G4 | SMAA 1x before the HUD (CMAA2 compared). **Evaluated and not kept** (section 18) | edge quality vs a 4x supersampled reference; texel interiors and HUD unchanged; temporal edge flicker measured in a pan; cost within budget on both platforms | 3-5 days |
 | G5 | Anisotropic filtering setting (if the census justifies it) | oblique textures sharper, nearest textures bit-identical; no new pipelines | 1-2 days |
 | G6 | Optional: shadow quality; GTAO (desktop) | owner's look approval; cost measured | each 3-5 days |
 
@@ -550,3 +551,97 @@ Vega 8, RADV RENOIR, Mesa 26.2.7, offscreen, uncapped, one 75 s run each; RADV a
 - `tests/scripts/dof_strength_live.drive`: its menu path corrected. G3's Scaling row moved Depth of field to the fifth
   row, so the drive had been changing Scaling. `tests/dof_strength_check.py` PASS again (100% 1.28, 50% 3.65, 0% 6.92).
 - Images (game-derived, local only): look/g5-tf-game-vs-16x, g5-far-game-above-16x.
+
+## 18. G4 results: anti-aliasing compared -- SMAA and CMAA2 (2026-11-29; not kept, removed 2026-11-30)
+
+**Decision** (the owner, 2026-11-30): neither SMAA nor CMAA2 goes into beta.7. The visible improvement is too small to
+justify either, and the game's voxel-art detail is not to be compromised for it. **Supersampling** (the rendering
+resolution above the window, reduced by G3's area filter) is the image-quality improvement instead of post-process
+anti-aliasing. The experiment (8d6f0b9) was reverted in the next commit; this section keeps its measurements and
+findings, and its code stays in the branch's history for reference.
+
+**What was built** (experimental: `DOTHEROES_AA=off|smaa|smaa-depth|cmaa2`, read at start; off by default, nothing
+made or recorded then):
+- The published code, unmodified, in `port/native/render/third_party/`, with its licence:
+  - SMAA (MIT; github.com/iryoku/smaa at 71c806a): `SMAA.hlsl`, `AreaTex.h`, `SearchTex.h`;
+  - CMAA2 (Apache-2.0; github.com/GameTechDev/CMAA2 at 071c6b0): `CMAA2.hlsl`.
+  - Neither has a dependency. Neither touches DirectX: both are compiled to SPIR-V by glslang, already in our build.
+- Licences: listed in docs/THIRD_PARTY.md and the licence audit, and both texts added to the download's `licenses/`.
+  Apache-2.0 requires that for CMAA2, since its text is embedded in the native library.
+- Placement: once a frame, on the display buffer at the rendering resolution, straight after the final composite and
+  before the HUD's draws. The HUD and its text are never filtered. In gamma space, as the buffer holds it.
+- **SMAA 1x** (the HIGH preset): three fragment passes of ours around its functions (the porting macros on our
+  descriptor layout), and a copy of the frame.
+  - `smaa`: SMAA's luma edges.
+  - `smaa-depth`: geometric edges only, from the scene's depth buffer. SMAA's own depth test compares raw depth
+    against 0.01, which this game's perspective depth never reaches between neighbouring blocks (measured: no edge
+    at all). Ours makes the depth proportional to distance; an edge is a relative step above 2%
+    (`DOTHEROES_AA_DEPTH_THRESHOLD`).
+- **CMAA2** (quality preset 2, luma edges): its four compute kernels, in place.
+  - A compute-shader compile of ours (`cs_spirv.cpp`): ps3recomp's translator takes vertex and fragment programs only.
+  - The display buffers get storage use, but only when CMAA2 is chosen.
+  - Its text is adjusted in memory for glslang (its `#error` lines dropped; three atomic literals made unsigned).
+    The file itself is untouched.
+- Their GPU time is a section of its own (passtime's "aa").
+- Development: `DOTHEROES_AA_PAIRS=<n>` writes the display buffer before and after the AA for the same frame.
+
+**Image quality** [M] (RTX 3070; the castle front and the first temple's first room; same-frame pairs before and after;
+presented frames against a 4K reference area-reduced to the output; mean error in 8-bit luma levels):
+
+| 720p | pixels changed (field / temple) | edge error vs 4K, field | edge error vs 4K, temple | texture interiors |
+|---|---|---|---|---|
+| AA off | -- | 7.77 | 5.18 | -- |
+| SMAA (luma) | 0.27% / 0.12% | 7.73 (-0.5%) | 4.99 (-3.7%) | unchanged |
+| SMAA (depth edges) | 0.22% / 0.05% | 7.73 (-0.5%) | 5.17 (-0.2%) | unchanged |
+| CMAA2 | 0.22% / 0.24% | 7.68 (-1.2%) | 5.06 (-2.3%) | unchanged |
+| for comparison: 1080p rendered into 720p (G3's area filter) | -- | 5.69 | 5.52 | -- |
+| for comparison: 1440p rendered into 720p | -- | 3.56 (-54%) | 2.72 (-47%) | -- |
+
+- **Little to correct.** At 720p the game's own post-processing (its depth of field, its bloom and the final
+  composite's resolve) leaves few hard edges. The voxels' edges mostly run along the screen's axes at this camera.
+  Both methods change a quarter of a percent of the pixels or less.
+  - Side by side at 2-3x, the 720p variants can't be told apart.
+  - The temple wall's diagonal silhouette (the clearest staircase) is barely smoothed: it is dark against black,
+    below the luma thresholds.
+- **Texture detail:**
+  - Flat areas and the grass's fine structure: unchanged in every mode (x0.99-1.00).
+  - Luma edges (SMAA, CMAA2) also touch the pixel art's own texel edges: the temple door's studs get softened
+    outlines. Faint (a few levels), but it is the voxel-art detail to keep.
+  - Depth edges change object silhouettes only: tree outlines, the castle's edges, the hero. Nothing on the ground's
+    block grid or a texture.
+- **HUD text:** identical in every mode (620 opaque pixels at 720p, 786 at 1080p; largest difference 0).
+- **Movement** (60 consecutive walking frames each; the second temporal difference on edges, after/before):
+  - field: SMAA x0.989, depth x0.998, CMAA2 x0.993;
+  - temple: x1.019, x1.000, x1.005.
+  - No ghosting (all three are spatial, with no history) and no flashing (the largest single change 42-63 levels, on
+    edges). No measurable gain in stability either.
+- **G3's scaling:** with every mode, Sharp at 2x keeps 100% of 2x2 blocks whole (1.000). Smooth: 0.050.
+- **Supersampling** through the rendering resolution (G3's area filter) is the one that changes the picture: 1440p
+  into 720p halves the edge error. It also brings out more texture detail (the grass's and the walls' patterns).
+  - Its cost: G0's 1.38 ms a frame at 1440p against 1.17 at 720p on the RTX 3070. It is over budget on the Vega 8
+    (G1's numbers).
+
+**Cost, RTX 3070, gameplay** [M] (the AA's own GPU time, uncapped, ~7,000-9,500 frames each):
+
+| | SMAA (luma) | SMAA (depth edges) | CMAA2 |
+|---|---|---|---|
+| 1280x720 | 0.15 ms | 0.13 ms | 0.06 ms |
+| 1920x1080 | 0.17 ms | 0.18 ms | 0.06 ms |
+| 2560x1440 | 0.25 ms | 0.26 ms | 0.07 ms |
+| 3840x2160 | 0.49 ms | 0.53 ms | 0.11 ms |
+
+- **AA off costs nothing:** the totals with it off are G5's baseline (1.17 / 1.21 / 1.40 / 2.50 ms), and no section
+  is recorded.
+- Vega 8: not measured. The request to the Linux instance was withdrawn with the decision.
+
+**Assessment** (as reported to the owner, before the decision):
+- Neither method improves this game's image enough to see at 720p and above.
+- CMAA2 is the cheaper, at a quarter of SMAA's cost, and slightly the better on the field's edges.
+- SMAA with depth edges is the only one that never touches the pixel art's own detail. It does almost nothing in
+  the temple.
+- The rendering resolution with G3's area filter is the real anti-aliasing where the GPU allows it.
+- **Recommendation:** keep neither in the settings. Remove the experiment from the branch, or keep it unbuilt as
+  evidence. If one is wanted anyway: CMAA2, as an off-by-default "Edge smoothing" (cheapest, measured safe in motion
+  and with Sharp scaling).
+- Images (game-derived, kept privately outside the repository): g4/look/cmp-field-hero, cmp-field-tree,
+  cmp-temple-left, cmp-temple-character, cmp-temple-door, temple-densest-720, temple-diagonal-6x, diffmap-720-*.
