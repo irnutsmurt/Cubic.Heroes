@@ -645,3 +645,22 @@ presented frames against a 4K reference area-reduced to the output; mean error i
   and with Sharp scaling).
 - Images (game-derived, kept privately outside the repository): g4/look/cmp-field-hero, cmp-field-tree,
   cmp-temple-left, cmp-temple-character, cmp-temple-door, temple-densest-720, temple-diagonal-6x, diffmap-720-*.
+
+**The removal, verified** [M] (f5790a5, 2026-11-30; RTX 3070, offscreen, the test installation rebuilt from it):
+- The source is identical to 16365d7's outside docs/. The native library holds no SMAA or CMAA2 code or text, and the
+  download no SMAA or CMAA2 licence; the licence audit regenerates unchanged.
+- Gameplay GPU totals, uncapped: 1.16 / 1.21 / 1.40 / 2.46 ms at 720p / 1080p / 1440p / 4K, against 1.17 / 1.21 / 1.40
+  / 2.50 before G4. No "aa" section exists. A leftover `DOTHEROES_AA=cmaa2` in the environment does nothing (no line
+  in the game's log; 1.18 ms at 720p and 2.59 ms at 4K, the difference in the scene's draws, which vary by 0.12 ms
+  between 4K runs).
+- G2: the launcher's Depth of field, Scaling and Texture filtering by controller, the settings tabs, and the in-game
+  strength (100% 1.28, 50% 3.65, 0% 6.92) PASS. G5: the in-game texture filtering (no pipeline built in play) PASS.
+  G3 offscreen: the 1:1 copy at native resolution (no scaled presents), the area filter from 4K into 1080p, Sharp and
+  Smooth at 2x: as before. The settings unit tests (25, 1 skipped) PASS.
+- G1 (tests/dof_highres_check.py, v1.01): the stripes exactly as G1 measured them (1080p 0.49 / 1.06, 1440p 0.70 /
+  1.03, 4K 1.61 / 2.01), the in-focus detail within 1.3%, every 1440p and 4K item PASS.
+  - **The 1080p focus-edge item is unreliable** (not a regression): across five runs the copy changes it by -3.6,
+    -1.5, -4.4, -2.5 and -2.7% against a 3% limit (G1's own runs: -2.0 and -1.8%), so it fails about one run in three.
+    The same runs repeated agree within 0.6%; the change is real and steady. Inside the region it is the blurred
+    background's: the water behind the trees -7.2% and the blurred stairs -3.2% (the stripes #19 removed), the trees'
+    interiors -1.6%. The test is unchanged pending the owner's decision.
