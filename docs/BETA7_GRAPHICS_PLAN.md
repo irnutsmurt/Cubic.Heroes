@@ -664,3 +664,38 @@ presented frames against a 4K reference area-reduced to the output; mean error i
     The same runs repeated agree within 0.6%; the change is real and steady. Inside the region it is the blurred
     background's: the water behind the trees -7.2% and the blurred stairs -3.2% (the stripes #19 removed), the trees'
     interiors -1.6%. The test is unchanged pending the owner's decision.
+
+## 19. G6a results: the shadow maps' detail (2026-11-30, experimental)
+
+**What was built** (experimental: `DOTHEROES_SHADOW_SCALE=1|2|4`, read at start; 1, the default, changes nothing):
+- The game draws its shadow map into a 1024x1024 depth target with no colour (a depth-only pass). Today it follows the
+  rendering resolution like every full-size target: 1024 at 720p, 1536 at 1080p, 2048 at 1440p, 3072 at 4K.
+- The switch draws the depth-only square targets at max(the rendering resolution's scale, the factor) of the game's
+  size: 2048 or 4096 at 720p. Nothing else changes. The game's own shadow programs sample it in normalised
+  coordinates. The viewport, scissor and depth bias's slope already follow a target's own scale (M11.2f).
+- The report lists the shadow maps made (`native shadow_maps x2: 2048x2048 (game 1024x1024)`).
+- The shadow map's clear (a surface with no colour) takes the same rule as its draws, so it is made once: no image
+  replaced at x1, x2 or x4. Its memory: +12 MB at x2, +60 MB at x4.
+
+**Image** [M] (RTX 3070, 720p, the castle front, presented stills; 4K reduced to 720p by G3's area filter as the
+reference):
+- At x1 the hero's and the trees' shadows have stair-steps along their outlines, two to three screen pixels each: the
+  shadow map's texels. At x2 they are mostly gone; at x4 the outlines follow the voxels' shapes, as in the 4K
+  reference. The shadows stay hard-edged, as the game draws them: only their outline's accuracy changes.
+- The tree shadows' error against the reference (mean, 5 strips x 3 stills; two stills of one run differ by 0.8-1.0):
+  x1 4.80, x2 4.08 (-15%), x4 3.97 (-17%). Most of what remains is the grass's detail, which only the 4K reference
+  resolves.
+- The first temple's first room: no difference (no shadow in view).
+
+**Cost, RTX 3070, gameplay** [M] (uncapped, ~7,000 frames each; the GPU's total a frame):
+
+| | x1 (as today) | x2 | x4 |
+|---|---|---|---|
+| 1280x720 | 1.17 ms (1024) | 1.17 ms (2048) | 1.21 ms (4096) |
+| 1920x1080 | 1.25 ms (1536) | 1.25 ms (2048) | 1.31 ms (4096) |
+| 2560x1440 | 1.41 ms (2048) | 1.40 ms (2048) | 1.52 ms (4096) |
+
+- x4's cost is in the scene's draws (the depth-only pass at 16 times the pixels). Vega 8: requested from the Linux
+  instance.
+- Images (game-derived, kept privately outside the repository): g6/look/cmp-field-hero-720, cmp-field-trees-720,
+  f720-diff-s1-s4-x8.

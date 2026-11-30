@@ -314,6 +314,7 @@ struct Img {
     VkFramebuffer fb = VK_NULL_HANDLE;
     std::unordered_map<uint64_t, VkImageView> views;   // (remap, format byte) -> a view with that crossbar
     uint32_t written = 0;                              // records have written it (or a handoff filled it)
+    bool depth_only = false;                           // beta.7 G6: a depth target drawn with no colour (a shadow map)
     uint32_t wgen = 0;                                 // beta.7 G0: bumped by every write (an area copy's freshness)
     // R7's target watch (DOTHEROES_R7_TARGET_WATCH=1, development): the
     // guest range of a local-memory target and the write-watch poll after
@@ -1167,6 +1168,28 @@ bool scalable(uint32_t loc, uint32_t w, uint32_t h)
     return true;
 }
 float target_scale(uint32_t loc, uint32_t w, uint32_t h) { return s_scale != 1.0f && scalable(loc, w, h) ? s_scale : 1.0f; }
+
+// beta.7 G6 (experimental): the shadow maps' detail, independent of the rendering resolution. DOTHEROES_SHADOW_SCALE=2|4
+// draws the depth-only square targets (the game's shadow maps) at max(the rendering resolution's scale, the factor) of
+// the game's size; 1 (the default) leaves them to the rendering resolution, as before.
+float shadow_factor()
+{
+    static float f = -1.0f;
+    if (f < 0.0f) {
+        const char* e = getenv("DOTHEROES_SHADOW_SCALE");
+        const int v = e ? atoi(e) : 1;
+        f = v == 2 || v == 4 ? (float)v : 1.0f;
+        if (f > 1.0f) fprintf(stderr, "[ppfx] shadow maps (experimental, DOTHEROES_SHADOW_SCALE): x%d\n", v);
+    }
+    return f;
+}
+float shadow_scale(uint32_t loc, uint32_t w, uint32_t h)
+{
+    const float base = target_scale(loc, w, h), f = shadow_factor();
+    return f > base && loc == 0 && w == h && w >= 256 ? f : base;
+}
+std::mutex s_shadow_lock;
+std::set<std::string> s_shadow_sizes;   // the depth-only targets made: "WxH (game gw x gh)"
 
 // A rectangle in the guest's pixels, in an image's own (scaled; clipped to nw x nh)
 void scale_rect(float s, const uint32_t in[4], uint32_t nw, uint32_t nh, uint32_t out[4])
@@ -4450,7 +4473,7 @@ bool nvidia_d24_bias_half()
 Img* depth_image(uint32_t loc, uint32_t off, VkFormat fmt, uint32_t w, uint32_t h, float sc = -1.0f)
 {
     Img*& o = s_depths[akey(loc, off)];
-    if (sc < 0.0f) sc = target_scale(loc, w, h);
+    if (sc < 0.0f) sc = o && o->depth_only ? shadow_scale(loc, w, h) : target_scale(loc, w, h);
     if (o && (o->fmt != fmt || o->gw < w || o->gh < h || o->sc != sc)) { s_retired.push_back(o); stats().n_retired++; o = nullptr; }
     if (!o) {
         o = make_depth_image(fmt, sdim(w, sc), sdim(h, sc));
@@ -4582,7 +4605,9 @@ void asp_clears(Batch& b, const Rec* r)
         }
         if ((k.mask & 0x03u) && sf.depth_format) {
             const VkFormat df = depth_vkformat(sf.depth_format);
-            Img* d = depth_image(sf.depth_location ? 1u : 0u, sf.depth_offset, df, sf.width, sf.height);
+            const uint32_t dloc = sf.depth_location ? 1u : 0u;   // beta.7 G6: a depth-only surface's, the shadow rule
+            Img* d = depth_image(dloc, sf.depth_offset, df, sf.width, sf.height,
+                                 sf.color_target ? -1.0f : shadow_scale(dloc, sf.width, sf.height));
             if (d) {
                 VkClearDepthStencilValue dv = { k.depth / 16777215.0f, k.stencil };
                 access(b.cb, d, kCopyDst);
@@ -5170,8 +5195,16 @@ void asp_draw(const Rec* r)
     Img* d = nullptr; VkFormat df = VK_FORMAT_UNDEFINED;
     if (sf.depth_format && (ra.depth_test || ra.stencil_test)) {
         df = depth_vkformat(sf.depth_format);
-        d = depth_image(sf.depth_location ? 1u : 0u, sf.depth_offset, df, W, H, t ? t->sc : -1.0f);
+        const uint32_t dloc = sf.depth_location ? 1u : 0u;
+        d = depth_image(dloc, sf.depth_offset, df, W, H, t ? t->sc : shadow_scale(dloc, W, H));
         if (!d) { unsupported(r, "asp: depth image"); return; }
+        if (!t && !d->depth_only) {   // beta.7 G6: a shadow map (the rule above for it from now on)
+            d->depth_only = true;
+            char z[96];
+            snprintf(z, sizeof z, "%ux%u (game %ux%u)", d->w, d->h, d->gw, d->gh);
+            std::lock_guard<std::mutex> g(s_shadow_lock);
+            s_shadow_sizes.insert(z);
+        }
     }
     if (!t && !d) { unsupported(r, "asp: neither a colour nor a depth target"); return; }
     // the vertex layout, the vertices [0, vcount), the indices
@@ -6397,7 +6430,8 @@ void rescale_targets(float ns, uint32_t frame)
     for (auto& kv : s_depths) {
         Img* o = kv.second;
         if (!o) continue;
-        const float want = target_scale((uint32_t)(kv.first >> 32), o->gw, o->gh);
+        const float want = o->depth_only ? shadow_scale((uint32_t)(kv.first >> 32), o->gw, o->gh)
+                                         : target_scale((uint32_t)(kv.first >> 32), o->gw, o->gh);
         if (want == o->sc) continue;
         s_retired.push_back(o); stats().n_retired++;
         kv.second = nullptr;   // made again at its next use (depth_image)
@@ -7561,6 +7595,15 @@ void passtime_report(FILE* f)
 
 // beta.7 G5: the sampler census (DOTHEROES_PPFX_SAMPLER_CENSUS)
 namespace ppfx {
+void shadow_report(FILE* f)
+{
+    std::lock_guard<std::mutex> g(s_shadow_lock);
+    if (s_shadow_sizes.empty()) return;
+    fprintf(f, "native shadow_maps x%g:", shadow_factor());
+    for (const auto& z : s_shadow_sizes) fprintf(f, " %s;", z.c_str());
+    fprintf(f, "\n");
+}
+
 void census_report(FILE* f)
 {
     if (!census_on()) return;
