@@ -711,3 +711,36 @@ Run offscreen on this PC (RTX 3070), as the release qualification runs them:
   figures.
 - So the branch's defaults (G1's area copy above scale 1, the depth of field at 100%, G3's present stage, the game's
   own texture filtering, the shadow maps as the rendering resolution makes them) leave the accepted rendering as it was.
+
+## 21. G1's focus-edge test reworked (2026-11-30; the owner approved the rework)
+
+The 1080p focus-edge item of tests/dof_highres_check.py was unreliable (section 18): its region mixed the trees in focus
+with the animated water behind them, whose blur is what the copy corrects. Reworked, with the G1 correction and the
+rendering unchanged; at each size (1080p, 1440p and 4K by default):
+- **The trees in focus:** their interiors only, within 3% of without the copy.
+- **The ground from the hero's feet down the screen**, static (two 720p runs agree within 0.04 levels), in focus at
+  the top and blurred at the bottom: the transition as the game draws it, judged against its own 720p frame.
+  - Its in-focus rows (380-440): within 3% of without the copy.
+  - Its transition rows (440-560), area-reduced to 720p: at most 0.90 as far from the 720p frame as without the copy
+    (G1's own ratio for the stripes).
+  - Each 30-row band of the transition: no further from 720p than without the copy (0.2 levels' allowance). A halo or
+    a shifted blur in one band shows here.
+  - The stripes along the transition and the blur (rows 440-710; the row-to-row variation of that difference): at most
+    0.90 of without. Without the copy, rows alternate between matching 720p and stripes 2.6-3.7 levels off at 4K.
+- **The water and the stairs behind the trees:** reported, not judged (the water animates differently in each run:
+  -0.5 to -7.5% between two runs of the same build).
+- **A self-check** on each run: the same items on the frames with injected faults, each of which must be caught -- the
+  in-focus area softened by a 0.6-pixel blur (caught by the trees and the in-focus ground: -9 to -49%), a 4-level halo
+  band in the transition (at 1080p and 1440p by the transition and its bands, at 4K by the bands), the stripes put
+  back (the frames without the copy: by the transition and the stripes).
+- The in-focus detail (the hero and the ground around) and the foreground's stripes are unchanged.
+
+Two runs of the reworked check on b46d65e [M]: 43 PASS, 0 FAIL each, the ground's figures identical between them:
+
+| with / without the copy | 1080p | 1440p | 4K |
+|---|---|---|---|
+| the trees in focus (within 3%) | 3.825 / 3.846 | 4.713 / 4.754 | 7.460 / 7.436 |
+| the ground in focus (within 3%) | 1.837 / 1.832 | 2.743 / 2.743 | 3.551 / 3.542 |
+| the transition's distance from 720p (at most 0.90) | 0.72 / 1.30 | 0.81 / 1.27 | 1.21 / 1.87 |
+| its four bands, with the copy (without) | 1.15 (1.56), 0.65 (1.36), 0.62 (1.44), 0.45 (0.84) | 1.41 (1.70), 0.71 (1.40), 0.59 (1.20), 0.51 (0.79) | 1.61 (2.42), 1.17 (1.58), 0.98 (1.97), 1.06 (1.53) |
+| the stripes along it (at most 0.90) | 0.20 / 0.39 | 0.25 / 0.35 | 0.24 / 0.59 |
