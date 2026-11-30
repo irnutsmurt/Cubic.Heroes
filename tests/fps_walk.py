@@ -34,8 +34,16 @@ def carry_on(d):
 
 def walks(p):
     """[(speed, steps)] a walk: the hero's position changes (one a frame) grouped by pauses over 0.2 s"""
-    changes = [(p.t[k], math.hypot(p.x[k] - p.x[k - 1], p.z[k] - p.z[k - 1])) for k in range(1, len(p.t))
-               if (p.x[k], p.z[k]) != (p.x[k - 1], p.z[k - 1])]
+    raw = [(p.t[k], math.hypot(p.x[k] - p.x[k - 1], p.z[k] - p.z[k - 1])) for k in range(1, len(p.t))
+           if (p.x[k], p.z[k]) != (p.x[k - 1], p.z[k - 1])]
+    # one frame's step caught in two samples (the log reads every 4 ms, and a step can land in two parts: a collision's
+    # push-back): changes under 5 ms apart are one step -- frames at 144 fps are 7 ms apart
+    changes = []
+    for t, s in raw:
+        if changes and t - changes[-1][0] < 0.005:
+            changes[-1] = (t, changes[-1][1] + s)
+        else:
+            changes.append((t, s))
     groups, cur = [], []
     for c in changes:
         if cur and c[0] - cur[-1][0] > 0.2:

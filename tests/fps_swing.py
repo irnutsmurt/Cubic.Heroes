@@ -14,7 +14,7 @@ checks that the sword still works at every rate:
                 order, state 1 a single frame, the cycle 0.40 s plus two frames (+-25 ms), the same for every press
                 length (+-20 ms: the press's length does not change the swing)
   hits          an enemy created in front of the hero (field 14) and swung at 12 times: at most one hit a swing on it,
-                the damage of a hit the reference run's
+                the damage of a hit the reference run's (where both runs hit it three times or more)
 
 Reported for the record: each state's length, the cycle, the hit's time into the swing. FAIL lines and exit status 1
 on a failed check."""
@@ -121,7 +121,9 @@ def main():
             if h["hits"]:
                 check(h["most"] <= 1, f"{name}: {h['most']} hits in one swing")
                 rh = ref["hits"].get(name)
-                if r is not ref and rh and rh.get("hits"):
+                # damage compared where both runs hit the enemy three times or more: an enemy that blocks (the black
+                # knight) is hit once or twice a run, and where that lands (his shield, his body) sets the damage
+                if r is not ref and rh and rh.get("hits", 0) >= 3 and h["hits"] >= 3:
                     check(h["damage"] == rh["damage"], f"{name}: {h['damage']:.0f} a hit against the reference's {rh['damage']:.0f}")
     print(f"\n{len(fails)} failure(s)")
     for f in fails:
