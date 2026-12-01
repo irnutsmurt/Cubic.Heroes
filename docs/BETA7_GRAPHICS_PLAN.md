@@ -876,7 +876,7 @@ ao100-crop-house, -temple, -pillars, -field5.
 | | RTX 3070, 720p / 1080p / 1440p / 4K | Vega 8 (the Linux instance), 720p / 1080p / 1440p |
 |---|---|---|
 | defaults (Standard, Off) | 1.18 / 1.22 / 1.40 / 2.49 ms (the baseline; no ao section) | 8.82 / 12.88 / 18.19 ms |
-| Shadow detail High | +0 / +0 / +0 / +0.1 ms (section 19) | +0.36 / +0.50 / -0.06 ms (1440p is 2048 already) |
+| Shadow detail High | +0 / +0 / +0 ms (section 19); 4K: none (its map is 3072 already, the same image) | +0.36 / +0.50 / -0.06 ms (1440p is 2048 already) |
 | Ambient occlusion On (its own time) | 0.15 / 0.22 / 0.35 / 0.80 ms | 1.54 / 2.88 / 5.06 ms |
 
 - On the Vega 8 at 60 fps (16.7 ms): 720p takes both (8.82 + 0.36 + 1.54 = 10.7 ms); at 1080p ambient occlusion is
