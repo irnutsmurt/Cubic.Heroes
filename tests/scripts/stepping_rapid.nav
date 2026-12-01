@@ -1,0 +1,29 @@
+# the Settings rows' stepping (beta.7 integration; tests/launcher_settings_stepping.py): the Depth of field row (100%)
+# left five times in quick succession -- faster than the worker answers -- then reversed (right three times, left
+# once): each press steps from the value last asked for, shown at once, and no answer shows an older value after it
+until 200000 PLAY
+wait 30
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+until 20000 Graphics
+expect Graphics
+down
+wait 20
+seek 8000 down 100%
+expect 100%
+left 5
+expect 50%
+wait 180
+expect 50%
+right 3
+left 1
+expect 70%
+wait 180
+expect 70%
+quit

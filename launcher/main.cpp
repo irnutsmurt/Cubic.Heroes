@@ -1535,6 +1535,11 @@ struct Status {
 // refresh_info's answers so far (whether the installation's settings are still to come: settings_pending)
 static bool g_info_answered = false, g_settings_answered = false, g_check_when_settings = false;
 
+// the settings rows' values asked for and not yet confirmed by the worker (key -> value): shown, and read by setting(),
+// in place of the stored ones until their write is answered (the settings' queue, below setting())
+static std::map<std::string, std::string> g_settings_wanted;
+static void settings_request(const std::vector<std::string>& extra, std::function<void(const json::Value&)> then);
+
 // the settings as the worker reported them; the log's detail handed on to the jobs the launcher starts (their
 // environment: tools/worker.py) -- the game reads the same setting from the file itself
 static void set_settings(const json::Value& v)
@@ -1623,7 +1628,7 @@ static void refresh_info()
             });
         }
         if (kind == "slots" || kind == "setup-app")
-            run("settings", { "--install", install_dir() }, "", false, [](const json::Value& s) {
+            settings_request({}, [](const json::Value& s) {
                 set_settings(s["data"]);
                 g_settings_answered = true;   // (an error too: the build's default channel then)
                 auto_prepare_check_later();
@@ -1636,8 +1641,102 @@ void auto_prepare_check_later() { g_auto_check_due = true; }
 
 static std::string setting(const char* key, const char* dflt)
 {
+    const auto w = g_settings_wanted.find(key);   // asked for on the Settings page, its write not yet answered
+    if (w != g_settings_wanted.end()) return w->second;
     const json::Value& v = g_st.settings["settings"][key]["value"];
     return v.is_null() ? dflt : v.str();
+}
+
+// ---- the settings' requests: one at a time, in the order asked (beta.7 integration) --------------------------------
+// Each request is a worker process of its own. Run side by side, their answers could arrive in any order -- an older
+// answer replacing the settings shown after a newer one -- and their writes of the file could interleave. So every
+// settings request (a read, a write, a reset) goes to the worker one at a time, in the order asked.
+// The Settings page's rows step from the value last asked for, shown at once (g_settings_wanted), never from the last
+// answer: presses made while a write runs gather (each key's latest value) and go in the next write -- none lost, none
+// stepped from a stale value, an older answer never shown over a newer choice. A key's asked-for value gives way to the
+// stored one when the write that carried it is answered (saved; or not: the error is shown) and nothing newer was asked
+// for meanwhile. Restore the defaults drops the values not yet written (the reset comes after any write already sent).
+// Before the launcher exits, what is queued or running is finished (settings_finish), so a value changed just before
+// quitting is saved.
+struct SettingsReq {
+    std::function<bool(std::vector<std::string>&)> args;   // the request's arguments, made when it is sent; false: dropped
+    std::function<void(const json::Value&)> then;
+};
+static std::deque<SettingsReq> g_settings_q;
+static bool g_settings_busy = false;                          // a request is with the worker
+static std::map<std::string, std::string> g_settings_unsent;  // the rows' values still to be written
+static bool g_settings_rows_queued = false;                   // a write of them is in the queue (it takes later presses too)
+static int g_settings_epoch = 0;                              // a reset of everything: older queued row writes dropped
+
+static void settings_next()
+{
+    while (!g_settings_busy && !g_settings_q.empty()) {
+        SettingsReq q = std::move(g_settings_q.front());
+        g_settings_q.pop_front();
+        std::vector<std::string> extra;
+        if (!q.args(extra)) continue;
+        std::vector<std::string> args = { "--install", install_dir() };
+        args.insert(args.end(), extra.begin(), extra.end());
+        if (g_nav_test) {   // the test's log: each write as it is sent, and its answer
+            g_nav_event += "  [settings sent:";
+            for (const std::string& x : extra) if (x.rfind("--", 0) != 0) g_nav_event += " " + x;
+            g_nav_event += "]";
+        }
+        g_settings_busy = true;
+        std::function<void(const json::Value&)> then = std::move(q.then);
+        run("settings", args, "", false, [then](const json::Value& r) {
+            g_settings_busy = false;
+            if (g_nav_test) g_nav_event += r["ok"].truthy() ? "  [settings answered]" : "  [settings failed]";
+            if (then) then(r);
+            settings_next();
+        });
+    }
+}
+
+// a request queued: its answer (the settings as they then are) shown, then `then`
+static void settings_request(const std::vector<std::string>& extra, std::function<void(const json::Value&)> then)
+{
+    g_settings_q.push_back({ [extra](std::vector<std::string>& a) { a = extra; return true; }, std::move(then) });
+    settings_next();
+}
+
+// a Settings row's new value: shown at once, written by the next write (with any other row's changed meanwhile)
+static void settings_set_row(const std::string& key, const std::string& value)
+{
+    g_settings_wanted[key] = value;
+    g_settings_unsent[key] = value;
+    if (g_settings_rows_queued) return;   // the write already queued takes it
+    g_settings_rows_queued = true;
+    auto sent = std::make_shared<std::map<std::string, std::string>>();
+    const int epoch = g_settings_epoch;
+    g_settings_q.push_back({ [sent, epoch](std::vector<std::string>& a) {
+        if (epoch != g_settings_epoch) return false;   // a reset of everything came after it was queued
+        g_settings_rows_queued = false;
+        sent->swap(g_settings_unsent);
+        g_settings_unsent.clear();
+        for (const auto& kv : *sent) { a.push_back("--set"); a.push_back(kv.first + "=" + kv.second); }
+        return !sent->empty();
+    }, [sent](const json::Value& r) {
+        if (r["ok"].truthy()) set_settings(r["data"]);
+        else show_result_error(r, "That setting wasn't saved");
+        for (const auto& kv : *sent) {   // answered: the stored value shown again, unless a newer one was asked for
+            const auto w = g_settings_wanted.find(kv.first);
+            if (w != g_settings_wanted.end() && w->second == kv.second && !g_settings_unsent.count(kv.first))
+                g_settings_wanted.erase(w);
+        }
+    } });
+    settings_next();
+}
+
+// Restore the defaults: the values asked for and not yet written dropped; after any write already sent
+static void settings_reset_all()
+{
+    g_settings_wanted.clear();
+    g_settings_unsent.clear();
+    g_settings_rows_queued = false;
+    g_settings_epoch++;
+    // (a row changed after this is written after it: its own queued write)
+    settings_request({ "--reset", "all" }, [](const json::Value& r) { if (r["ok"].truthy()) set_settings(r["data"]); });
 }
 
 // The update channel. Before the installation's settings are known, the build's own default -- as the worker's schema
@@ -1786,9 +1885,8 @@ static void after_install_shaders()
     if (setting("LAUNCHER_SHADERS_AFTER_UPDATE", "0") == "1") { bg_prepare(false, "after the install"); return; }
     ask("The game is installed", "Would you like to precompile shaders now? This is recommended to reduce stuttering "
         "during gameplay.", "Precompile Now (recommended)", false, [] {
-        run("settings", { "--install", install_dir(), "--set", "LAUNCHER_SHADERS_AFTER_UPDATE=1",
-                          "--set", "LAUNCHER_SHADERS_ON_DRIVER_CHANGE=1" },
-            "", false, [](const json::Value& r) { if (r["ok"].truthy()) set_settings(r["data"]); });
+        settings_request({ "--set", "LAUNCHER_SHADERS_AFTER_UPDATE=1", "--set", "LAUNCHER_SHADERS_ON_DRIVER_CHANGE=1" },
+                         [](const json::Value& r) { if (r["ok"].truthy()) set_settings(r["data"]); });
         bg_prepare(false, "after the install");
     });
     g_confirm.no = "Skip for Now";
@@ -2894,10 +2992,9 @@ static void start_install(int version, bool also_v100, bool shaders, bool resume
         // updates and repairs, the shaders as the player chose here)
         auto keep_answers = [shaders] {
             write_text(game_update_marker(), CUBIC_VERSION "\n");
-            run("settings", { "--install", install_dir(), "--set", std::string("LAUNCHER_SHADERS_AFTER_UPDATE=") +
-                              (shaders ? "1" : "0"), "--set", std::string("LAUNCHER_SHADERS_ON_DRIVER_CHANGE=") +
-                              (shaders ? "1" : "0") },
-                "", false, [](const json::Value& s) { if (s["ok"].truthy()) set_settings(s["data"]); });
+            settings_request({ "--set", std::string("LAUNCHER_SHADERS_AFTER_UPDATE=") + (shaders ? "1" : "0"), "--set",
+                               std::string("LAUNCHER_SHADERS_ON_DRIVER_CHANGE=") + (shaders ? "1" : "0") },
+                             [](const json::Value& s) { if (s["ok"].truthy()) set_settings(s["data"]); });
         };
         if (r["ok"].truthy()) {
             g_prefs.update_offer = version == 1 ? "accepted" : "declined";   // answered here: Play doesn't offer it again
@@ -4904,7 +5001,8 @@ static void page_settings()
             title(section.c_str(), 24);
             last_cat = section;
         }
-        const std::string key = kv.first, val = x["value"].str();
+        // the value last asked for (shown at once, stepped from), else the stored one (the settings' queue, above)
+        const std::string key = kv.first, val = setting(key.c_str(), x["value"].str().c_str());
         std::string shown = val;
         auto ch = choices.find(key);
         std::vector<std::string> cycle;
@@ -4966,20 +5064,13 @@ static void page_settings()
             auto it = std::find(cycle.begin(), cycle.end(), val);
             int at = it == cycle.end() ? 0 : (int)(it - cycle.begin());
             at = (at + dir + (int)cycle.size()) % (int)cycle.size();
-            run("settings", { "--install", install_dir(), "--set", key + "=" + cycle[at] }, "", false, [](const json::Value& r) {
-                if (r["ok"].truthy()) set_settings(r["data"]);
-                else show_result_error(r, "That setting wasn't saved");
-            });
+            settings_set_row(key, cycle[at]);
         }
     }
     ImGui::Dummy(ImVec2(0, S(10)));
     if (big_button("Restore the defaults", ImVec2(S(340), 0)))
         ask("Restore every setting's default?", "Every setting goes back to its default. Your saves are not touched.",
-            "Restore", false, [] {
-            run("settings", { "--install", install_dir(), "--reset", "all" }, "", false, [](const json::Value& r) {
-                if (r["ok"].truthy()) set_settings(r["data"]);
-            });
-        });
+            "Restore", false, [] { settings_reset_all(); });
     // (0.2.0-beta.5: Add to Steam, the shortcuts and the install folder are on Install / Manage)
     ImGui::EndChild();
 }
@@ -5951,6 +6042,33 @@ static void backdrop(ImDrawList* dl, ImVec2 o, ImVec2 sz, float foot, float t)
     }
 }
 
+// the quick queries: their answers taken and their callbacks run, on this thread
+static void pump_queries()
+{
+    for (size_t i = 0; i < g_queries.size();) {
+        pump(*g_queries[i]);
+        if (g_queries[i]->finished) {
+            auto then = std::move(g_queries[i]->then);
+            json::Value r = std::move(g_queries[i]->result);
+            g_queries.erase(g_queries.begin() + i);
+            if (then) then(r);
+        } else {
+            i++;
+        }
+    }
+}
+
+// before the launcher exits: the settings' requests still queued or with the worker finished (at most max_s seconds)
+static void settings_finish(double max_s)
+{
+    const Uint64 t0 = SDL_GetPerformanceCounter();
+    while ((g_settings_busy || !g_settings_q.empty()) &&
+           (double)(SDL_GetPerformanceCounter() - t0) / SDL_GetPerformanceFrequency() < max_s) {
+        pump_queries();
+        SDL_Delay(5);
+    }
+}
+
 static void frame()
 {
     g_prompts.clear();
@@ -6025,17 +6143,7 @@ static void frame()
                 });
         }
     }
-    for (size_t i = 0; i < g_queries.size();) {   // the quick queries: their callbacks run here, on this thread
-        pump(*g_queries[i]);
-        if (g_queries[i]->finished) {
-            auto then = std::move(g_queries[i]->then);
-            json::Value r = std::move(g_queries[i]->result);
-            g_queries.erase(g_queries.begin() + i);
-            if (then) then(r);
-        } else {
-            i++;
-        }
-    }
+    pump_queries();   // the quick queries: their callbacks run here, on this thread
     ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->Pos);
     ImGui::SetNextWindowSize(vp->Size);
@@ -6386,6 +6494,8 @@ struct NavScript {
     ImGuiID reach_from = 0;
     std::map<ImGuiID, std::string> reach_seen;
     bool seek_held = false;   // the seek's key is down (pressed, its release not yet sent)
+    Uint32 held_until = 0;    // "hold MS DIR": the key down until then (SDL_GetTicks)
+    ImGuiKey held_key = ImGuiKey_None;
     std::string until_text, seek_text;
     ImGuiKey seek_key = ImGuiKey_None;
     std::string dir, shot;
@@ -6403,7 +6513,8 @@ struct NavScript {
             if (st.op == "expect" || st.op == "see" || st.op == "type" || st.op == "devlabel") {   // the rest of the line
                 std::getline(ls, rest);
                 st.arg = rest.substr(std::min(rest.size(), rest.find_first_not_of(' ')));
-            } else if (st.op == "until" || st.op == "seek") {   // "until N TEXT", "seek N DIR TEXT": at most N
+            } else if (st.op == "until" || st.op == "seek" || st.op == "hold") {   // "until N TEXT", "seek N DIR
+                // TEXT": at most N frames; "hold MS DIR": the key held down MS milliseconds
                 ls >> st.n;                                         // frames, then the rest of the line
                 std::getline(ls, rest);
                 st.arg = rest.substr(std::min(rest.size(), rest.find_first_not_of(' ')));
@@ -6426,6 +6537,8 @@ struct NavScript {
         if (op == "down") return ImGuiKey_GamepadDpadDown;
         if (op == "left") return ImGuiKey_GamepadDpadLeft;
         if (op == "right") return ImGuiKey_GamepadDpadRight;
+        if (op == "kleft") return ImGuiKey_LeftArrow;     // the keyboard's
+        if (op == "kright") return ImGuiKey_RightArrow;
         if (op == "a") return ImGuiKey_GamepadFaceDown;
         if (op == "b") return ImGuiKey_GamepadFaceRight;
         if (op == "x") return ImGuiKey_GamepadFaceLeft;
@@ -6464,6 +6577,14 @@ struct NavScript {
         // its stick every frame, and two differing values a frame would queue up (ImGui trickles them) and delay the rest
         g_nav_rstick = rs > 1 ? 1.0f : 0.0f;
         if (rs > 0) { rs--; return; }
+        if (held_key != ImGuiKey_None) {   // "hold MS DIR": down for MS milliseconds of real time (ImGui repeats it
+            // meanwhile, by time: the test's frames are not paced), then released
+            if (SDL_GetTicks() < held_until) return;
+            io.AddKeyAnalogEvent(held_key, false, 0.0f);
+            held_key = ImGuiKey_None;
+            wait = 12;
+            return;
+        }
         if (wait > 0) { wait--; return; }
         if (idle > 0) {   // "idle N": until the background preparation ends (N frames at most)
             if (g_bg && --idle > 0) return;
@@ -6562,6 +6683,10 @@ struct NavScript {
             wait = 12;
         } else if (st.op == "wait") {
             wait = st.n;
+        } else if (st.op == "hold") {
+            held_key = key(st.arg);
+            held_until = SDL_GetTicks() + (Uint32)std::max(1, st.n);
+            if (held_key != ImGuiKey_None) io.AddKeyAnalogEvent(held_key, true, 1.0f);
         } else if (st.op == "rs") {
             rs = st.n + 1;
         } else if (st.op == "type") {   // "type TEXT": typed as a keyboard would (into the field or keyboard on screen)
@@ -6970,6 +7095,7 @@ int main(int argc, char** argv)
         }
         g_prefs.save();
     }
+    settings_finish(10.0);   // a setting changed just before quitting is saved
     g_queries.clear();
     g_op.reset();
     ImGui_ImplSDLRenderer2_Shutdown();

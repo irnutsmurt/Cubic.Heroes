@@ -1,0 +1,27 @@
+# the Settings rows' stepping (beta.7 integration): a key held on the Depth of field row (100%) -- its repeats far
+# faster than the worker answers (held 600 ms: ImGui's first repeat after 0.275 s, then every 0.05 s -- about seven
+# steps); the value shown on release is the one kept, and saved (the test reads both). The keyboard's left arrow: the
+# row's handler takes it and the D-pad alike (ImGui's repeat), and this harness cannot hold its simulated D-pad (with
+# no controller connected it gives one press however long it is held)
+until 200000 PLAY
+wait 30
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+until 20000 Graphics
+expect Graphics
+down
+wait 20
+seek 8000 down 100%
+expect 100%
+hold 600 kleft
+wait 2
+expect %
+wait 180
+expect %
+quit

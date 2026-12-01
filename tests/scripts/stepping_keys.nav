@@ -1,0 +1,24 @@
+# the Settings rows' stepping (beta.7 integration): the keyboard's arrows on the Texture filtering row (Game default),
+# right three times in quick succession, then left once: 4x anisotropic shown and kept
+until 200000 PLAY
+wait 30
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+until 20000 Graphics
+expect Graphics
+down
+wait 20
+seek 8000 down Game default
+expect Game default
+kright 3
+kleft 1
+expect 4x anisotropic
+wait 180
+expect 4x anisotropic
+quit
