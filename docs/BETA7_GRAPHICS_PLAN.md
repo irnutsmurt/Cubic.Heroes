@@ -908,4 +908,14 @@ ao100-crop-house, -temple, -pillars, -field5.
   entry hall was within them on its third: its first two stopped the hero 0.22 and 0.33 units short of the reference's
   camera (-47.42 and -47.53 against -47.2; the drive's walk has a 0.25-unit tolerance), and the floor's reflection
   and the frame then differ wholesale (74% of the combined buffer). At the reference's camera (-47.20, as at 649b72c)
-  it is within. The scene's drive, not the rendering: its placement could be made exact (a follow-up).
+  it is within. The scene's drive, not the rendering.
+- **The entry hall's placement made exact** (the owner, 2026-12-01; tests only, no gameplay or rendering change):
+  - tests/scenarios/rpcs3ref_entry_hall.drive keeps its walk (it sets the hero's facing: up and to the right, as in
+    RPCS3's capture) and then places him at (16.4, -47.2) with the developer state's `place`, as the corridor's drive
+    does; the camera follows his z (its x is held at the hall's edge, 14.4);
+  - tests/rpcs3_reference.py compares no scene whose camera is more than 0.02 off its reference's: it reports "camera
+    off the reference by (dx, dz): the scene's placement, not the rendering -- not compared" instead of an image
+    difference (checked with a run faked 0.30 short);
+  - a development build of ffc1e9e: the entry hall 5 of 5 at the reference's camera (14.40, -47.20) and within the
+    accepted figures; the dungeon door, the corridor, the king's close-up and the editor at their cameras exactly and
+    within.

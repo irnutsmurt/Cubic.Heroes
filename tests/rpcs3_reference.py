@@ -38,6 +38,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MANIFEST = os.path.join(ROOT, "tests", "rpcs3_reference.json")
 REFDIR = os.path.join(ROOT, "build", "reference", "rpcs3")
+CAMERA_TOLERANCE = 0.02   # a run's camera against the reference's (the area's units): every scene places it exactly
 
 
 def manifest():
@@ -236,6 +237,14 @@ def run(scene, binary, tag, extra):
         last = [ln for ln in st if ln.strip()][-1].split() if st else []
         if len(last) > 3:
             print("camera %s %s (reference %s %s)" % (last[2], last[3], m["camera"][0], m["camera"][1]))
+            # beta.7: a camera off the reference's changes the whole picture -- the scene's placement, not the rendering:
+            # not compared (CAMERA_TOLERANCE in the area's units)
+            dx, dz = float(last[2]) - m["camera"][0], float(last[3]) - m["camera"][1]
+            if abs(dx) > CAMERA_TOLERANCE or abs(dz) > CAMERA_TOLERANCE:
+                why = ("camera off the reference by (%.2f, %.2f): the scene's placement, not the rendering -- not compared"
+                       % (dx, dz))
+                print("  " + why)
+                return {}, [why]
     return check(scene, dump)
 
 
