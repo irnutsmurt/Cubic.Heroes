@@ -1,19 +1,18 @@
-From e6b0d40e3dc46482cee78b11ab9d736a7195f6b0 Mon Sep 17 00:00:00 2001
+From c616d27b928d71cdc3bee62162d07d13850c6e79 Mon Sep 17 00:00:00 2001
 From: giteaguy <73799093+irnutsmurt@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 01:59:27 -0800
 Subject: [PATCH] rsx_vulkan_backend: the display's HDR capability reported --
- its surface formats and colour spaces, once (beta.7; sRGB presented as
- before)
+ available colour spaces apart from the game's SDR output, once (beta.7)
 
 ---
- libs/video/rsx_vulkan_backend.c | 32 +++++++++++++++++++++++++++++---
- 1 file changed, 29 insertions(+), 3 deletions(-)
+ libs/video/rsx_vulkan_backend.c | 33 ++++++++++++++++++++++++++++++---
+ 1 file changed, 30 insertions(+), 3 deletions(-)
 
 diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
-index 18265c0..4a6ba12 100644
+index 18265c0..7b95682 100644
 --- a/libs/video/rsx_vulkan_backend.c
 +++ b/libs/video/rsx_vulkan_backend.c
-@@ -2355,6 +2355,26 @@ static int vk_create_swapchain(void)
+@@ -2355,6 +2355,27 @@ static int vk_create_swapchain(void)
              return -1;
          }
      }
@@ -32,15 +31,16 @@ index 18265c0..4a6ba12 100644
 +                scrgb |= cs == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
 +                at += (size_t)snprintf(line + at, sizeof line - at, "%s%d/%d", i ? " " : "", (int)fmts[i].format, (int)cs);
 +            }
-+            fprintf(stderr, "[RSX vulkan] the display: %u surface format(s) (format/colour space: %s); HDR10 (ST 2084) "
-+                            "%s, scRGB (extended linear sRGB) %s -- presented in sRGB\n", nf, line,
-+                    hdr10 ? "offered" : "not offered", scrgb ? "offered" : "not offered");
++            fprintf(stderr, "[RSX vulkan] the display's HDR capability: HDR10 (ST 2084) %s, scRGB (extended linear sRGB) "
++                            "%s -- the game's output: SDR in sRGB, HDR output not used (%u surface format(s), "
++                            "format/colour space: %s)\n", hdr10 ? "available" : "not available",
++                    scrgb ? "available" : "not available", nf, line);
 +        }
 +    }
      /* UNORM, not SRGB: the offscreen target holds the guest's values as-is. In the sRGB colour space (the game's
       * picture): a surface lists a format once per colour space it offers, and an HDR or extended one is not it. */
      VkSurfaceFormatKHR fmt = fmts[0];
-@@ -6239,16 +6259,22 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -6239,16 +6260,22 @@ static int vk_init_all(u32 width, u32 height, const char* title)
          PFN_vkEnumerateInstanceExtensionProperties en = (PFN_vkEnumerateInstanceExtensionProperties)
              pvkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
          u32 have = 0;

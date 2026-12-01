@@ -926,14 +926,29 @@ beta.8 adds HDR output (docs/M13_PLAN.md section 2); beta.7 contributes the pres
 and the report of what the display offers, with no visible change:
 - **ps3recomp patch 0180** (libs/video/rsx_vulkan_backend.c): with a window, VK_EXT_swapchain_colorspace is enabled when
   the Vulkan loader has it, so the surface lists the colour spaces it offers beyond sRGB. When the swapchain is made,
-  one line in the game's log: the surface's formats and colour spaces, and whether HDR10 (ST 2084) and scRGB (extended
-  linear sRGB) are offered -- `[RSX vulkan] the display: N surface format(s) (format/colour space: ...); HDR10 (ST 2084)
-  offered|not offered, scRGB (extended linear sRGB) offered|not offered -- presented in sRGB`.
+  one line in the game's log, the display's availability apart from the game's output: `[RSX vulkan] the display's HDR
+  capability: HDR10 (ST 2084) available|not available, scRGB (extended linear sRGB) available|not available -- the
+  game's output: SDR in sRGB, HDR output not used (N surface format(s), format/colour space: ...)`.
 - **Nothing presented changes:** the swapchain's format is chosen as before -- an 8-bit UNORM format in the sRGB colour
   space first; an HDR or extended colour space is only reported. Offscreen there is no surface: no line.
 - The patch series: 180 patches, applied cleanly to the pinned revision in a fresh clone (the backend identical to the
   working copy). beta7-graphics has its own runtime working copy (build/ps3recomp-b7g, branch beta7-graphics of the
   runtime's repository), so beta.6's builds keep theirs.
 - **Verified offscreen** [M]: the test installation rebuilt with it (the package's runtime holds the patch); the
-  castle front's still drive ran, no Vulkan error, and no report line (no surface offscreen, as intended). On a
-  display: pending the owner's approval of a short on-screen run (the line itself is what a window adds).
+  castle front's still drive ran, no Vulkan error, and no report line (no surface offscreen, as intended).
+- **Verified on the display** [M] (the owner's approval, 2026-12-01: the desktop guard for 5 minutes, revoked at once;
+  a 1280x720 window on this PC's main display (RTX 3070); the Khronos validation layer on):
+  - the line: `HDR10 (ST 2084) available, scRGB (extended linear sRGB) available -- the game's output: SDR in sRGB,
+    HDR output not used (7 surface format(s), format/colour space: 44/0 50/0 37/0 43/0 97/1000104002 64/1000104008
+    64/0)`; the swapchain format 44 (B8G8R8A8_UNORM) in colour space 0 (sRGB nonlinear), as before;
+  - **the same seven surface formats as the Vulkan SDK's vulkaninfo** lists for the RTX 3070's Win32 surface, in the
+    same order: B8G8R8A8_UNORM, B8G8R8A8_SRGB, R8G8B8A8_UNORM, R8G8B8A8_SRGB in sRGB; R16G16B16A16_SFLOAT in extended
+    linear sRGB (scRGB); A2B10G10R10_UNORM_PACK32 in HDR10 (ST 2084) and in sRGB;
+  - **Windows' own state** (DisplayConfigGetDeviceInfo's advanced colour, before and after): both displays (one
+    1920x1080 at 143.98 Hz, the other 1920x1080 at 74.97 Hz) support HDR, with HDR **off**, 8 bits per channel, colour
+    encoding RGB -- unchanged by the run. So the driver offers the HDR colour spaces while Windows' HDR is off: beta.8's
+    HDR output will need Windows' own state as well (its advanced colour enabled), not the surface's list alone;
+  - the castle front rendered normally (frames captured), 0 validation errors (10 warnings: the layer's known one for
+    the depth-only shadow pass), the drive done in 52 s; no display setting changed (the window mode, 1280x720).
+  - The first attempt was ended by the desktop guard at 3.5 s (the game's window covered by another window: it was not
+    kept on top); the report line was already written. The retry kept the window on top.
