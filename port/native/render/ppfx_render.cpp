@@ -1402,7 +1402,13 @@ uint64_t key_ppfx(const uint8_t* vp, uint32_t vpn, const uint8_t* fp, uint32_t f
     k = rsx_fp_structural_hash(fp, fpn, k);
     const uint32_t ints[] = { t.fp_ctrl & 0x4Eu, t.srgb, t.cube, t.vol, t.shadow_mask, t.unnorm_mask, t.gamma_units,
                               t.expand_units, t.layout_mask, s.stride, s.rt, s.color_mask, s.front_face, s.zminmax };
-    return key_arrays(t, fnv(ints, sizeof ints, k));
+    k = fnv(ints, sizeof ints, k);
+    if (s.blend) {   // the depth of field's composite blended by its strength (below 100%): its own pipeline; every
+                     // other PPFX pipeline (no blending) keeps its key and its prepared pipeline
+        const uint32_t bl[] = { s.blend, s.blend_sf_rgb, s.blend_df_rgb, s.blend_sf_a, s.blend_df_a, s.blend_eq_rgb, s.blend_eq_a };
+        k = fnv(bl, sizeof bl, k);
+    }
+    return key_arrays(t, k);
 }
 
 // asp's: the programs' identities (Blob::hash and size; the structural hash, seed 0xF5), the translation, the
@@ -1578,7 +1584,8 @@ static VkBool32 depth_clamp(uint32_t zminmax)
 // The pipeline for this record: its programs as the engine makes them, with
 // the record's texture, sampler and surface parameters, and its render state.
 // 0 when it cannot be made.
-const Pipe* pipeline(const Rec* r, const rsx_vertex_layout_plan& layout, VkFormat rt, rsx_fp_constant_block* consts)
+const Pipe* pipeline(const Rec* r, const rsx_vertex_layout_plan& layout, VkFormat rt, rsx_fp_constant_block* consts,
+                     bool dof_fold = false)
 {
     const State& st = r->st;
     const uint8_t* vp = r->vp->bytes.data();
@@ -1630,6 +1637,12 @@ const Pipe* pipeline(const Rec* r, const rsx_vertex_layout_plan& layout, VkForma
     PipeState s = {};   // M9.2: what make_pipeline builds it from (kept, with the programs, for preparation)
     s.kind = kPipePpfx; s.rt = (uint32_t)rt; s.stride = layout.stride; s.count = layout.count;
     s.color_mask = ra.color_mask; s.front_face = ra.front_face; s.zminmax = ra.zminmax;
+    if (dof_fold) {   // the depth of field's composite drawn over the sharp frame it samples, by its strength
+        s.blend = 1;
+        s.blend_sf_rgb = s.blend_sf_a = 0x8003;   // CONSTANT_ALPHA: the composite's share (the strength)
+        s.blend_df_rgb = s.blend_df_a = 0x8004;   // ONE_MINUS_CONSTANT_ALPHA: the sharp frame's
+        s.blend_eq_rgb = s.blend_eq_a = 0x8006;   // ADD
+    }
     const Tr tr = { fp_ctrl, srgb, cube, vol, shadow_mask, unnorm_mask, gamma_units, expand_units, layout.mask, 0u, 0u,
                     gamma, expand, (const uint32_t (*)[3])unnorm, shadow };
     const uint64_t k = key_ppfx(vp, vp_bytes, fp, fp_size, s, tr);
@@ -2114,8 +2127,8 @@ VkResult make_pipeline(const PipeState& in, VkShaderModule vsm, VkShaderModule f
     ds.front = face; ds.back = face;
     ds.minDepthBounds = 0.0f; ds.maxDepthBounds = 1.0f;
     VkPipelineColorBlendAttachmentState cba = {};
-    cba.blendEnable = asp && s.blend ? VK_TRUE : VK_FALSE;
-    if (asp) {
+    cba.blendEnable = s.blend ? VK_TRUE : VK_FALSE;   // a PPFX pipeline's only for the depth of field's fold (below)
+    if (asp || s.blend) {
         cba.srcColorBlendFactor = gcm_blend_factor(s.blend_sf_rgb); cba.dstColorBlendFactor = gcm_blend_factor(s.blend_df_rgb);
         cba.colorBlendOp = gcm_blend_op(s.blend_eq_rgb);
         cba.srcAlphaBlendFactor = gcm_blend_factor(s.blend_sf_a); cba.dstAlphaBlendFactor = gcm_blend_factor(s.blend_df_a);
@@ -4050,6 +4063,19 @@ int dof_now()
     }
     return v;
 }
+// The depth of field below 100%: the mix with the sharp frame folded into the composite's own blending (the default:
+// no extra full-screen pass), or (DOTHEROES_DOF_MIX=pass, development, for comparisons) the separate mix pass below,
+// as beta.7's G2 first drew it
+bool dof_mix_folded()
+{
+    static int f = -1;
+    if (f < 0) {
+        const char* e = getenv("DOTHEROES_DOF_MIX");
+        f = !(e && !strcmp(e, "pass"));
+        fprintf(stderr, "[ppfx] the depth of field's mix below full strength: %s\n", f ? "folded into the composite" : "its own pass");
+    }
+    return f != 0;
+}
 // the mix: a full-frame triangle sampling unit 0 (the composite's own snapshot, in the composite's own descriptor
 // set), blended into the target by the constant alpha: dst = src (1 - s) + dst s
 const char* const kDofMixVs =
@@ -4552,7 +4578,12 @@ void draw(const Rec* r)
     else for (uint32_t i = 0; i < n_draw; i++) idx[i] = i;
     // the pipeline
     rsx_fp_constant_block fc;
-    const Pipe* P = pipeline(r, layout, rt, &fc);
+    // the depth of field below full strength: the composite itself blends over the sharp frame it samples (the target
+    // holds it as the draw begins), by its strength -- no pass after it (DOTHEROES_DOF_MIX=pass: the separate mix
+    // pass, development)
+    const int dof_sp = is_dof ? dof_now() : 100;
+    const bool dof_fold = is_dof && dof_sp > 0 && dof_sp < 100 && dof_mix_folded();
+    const Pipe* P = pipeline(r, layout, rt, &fc, dof_fold);
     if (!P) { unsupported(r, "pipeline"); return; }
     // constants: the vertex program's and the viewport epilogue; the fragment
     // program's buffered constants and the alpha/window slot
@@ -4715,8 +4746,11 @@ void draw(const Rec* r)
     F.vkCmdSetScissor(b.cb, 0, 1, &s);
     F.vkCmdSetStencilReference(b.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);   // stencil off (checked above)
     F.vkCmdSetDepthBias(b.cb, 0.0f, 0.0f, 0.0f);
-    float bc[4];   // blend is off (checked above): the constant is not read -- the record's, as at every draw (issue #20)
+    // blend is off (checked above): the constant is not read -- the record's, as at every draw (issue #20); but the
+    // depth of field's folded composite blends by it: its alpha is the composite's share, the strength
+    float bc[4];
     blend_constants(st, bc);
+    if (dof_fold) { bc[0] = bc[1] = bc[2] = 0.0f; bc[3] = dof_sp / 100.0f; }
     F.vkCmdSetBlendConstants(b.cb, bc);
     F.vkCmdBindDescriptorSets(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pl, 0, 1, &set, 0, nullptr);
     F.vkCmdBindVertexBuffers(b.cb, 0, 1, &b.up.b, &o_v);
@@ -4726,8 +4760,9 @@ void draw(const Rec* r)
     occ_end(b);
     F.vkCmdEndRenderPass(b.cb);
     mark(b, pti >= 0 ? (Sect)(16 + pti) : kSectDraw);   // beta.7 G0
-    if (is_dof) {   // beta.7 G2: below full strength, mixed with the sharp frame it was drawn from
-        const int sp = dof_now();
+    if (dof_fold) stats().n_dof_mixed++;   // mixed by the composite's own blending
+    if (is_dof && !dof_fold) {   // beta.7 G2: below full strength, mixed with the sharp frame it was drawn from
+        const int sp = dof_sp;
         VkPipeline mp = sp > 0 && sp < 100 ? dofmix_pipeline(rt) : VK_NULL_HANDLE;
         if (mp) {
             access(b.cb, t, kAttach);

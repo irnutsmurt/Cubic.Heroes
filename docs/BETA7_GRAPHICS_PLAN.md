@@ -364,7 +364,12 @@ it (the field's pass 9, the temple's pass 4).
 - **100 %:** drawn as the game draws it. Nothing else changes.
 - **0 %:** not drawn. Bloom, glare, star and the final composite run on from the sharp frame.
 - **1-99 %:** drawn, then mixed with the sharp snapshot it was drawn from by a small pass of our own:
-  out = sharp + s (composite - sharp). The blur is the same, less of it.
+  out = sharp + s (composite - sharp). The blur is the same, less of it. **Integration (beta.7 review, item 4):** the
+  mix is folded into the composite's own draw -- its target holds the sharp frame as the draw begins, so the
+  composite blends over it (CONSTANT_ALPHA, ONE_MINUS_CONSTANT_ALPHA, the constant's alpha the strength): the same
+  terms, no extra full-screen pass (RTX 3070 at 50 %, 4K: +0.14 ms over 100 % instead of +0.38). Its pipeline has
+  its own key (blending enters a PPFX key only when set). `DOTHEROES_DOF_MIX=pass` (development) draws the separate
+  pass, for comparisons.
 - **Why a mix, not the game's weights scaled:** the composite (its translated program, read locally) blends toward
   three blur levels by ramps of the scene's alpha, and adds an edge term that uses the blur levels' own alpha.
   Scaling only the ramps would leave that edge term at full strength: halos at low settings.
