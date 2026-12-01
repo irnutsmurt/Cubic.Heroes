@@ -919,3 +919,21 @@ ao100-crop-house, -temple, -pillars, -field5.
   - a development build of ffc1e9e: the entry hall 5 of 5 at the reference's camera (14.40, -47.20) and within the
     accepted figures; the dungeon door, the corridor, the king's close-up and the editor at their cameras exactly and
     within.
+
+## 24. HDR preparation: the display's capability reported (2026-12-01; section 8's beta.7 part)
+
+beta.8 adds HDR output (docs/M13_PLAN.md section 2); beta.7 contributes the present stage it plugs into (G3, section 16)
+and the report of what the display offers, with no visible change:
+- **ps3recomp patch 0180** (libs/video/rsx_vulkan_backend.c): with a window, VK_EXT_swapchain_colorspace is enabled when
+  the Vulkan loader has it, so the surface lists the colour spaces it offers beyond sRGB. When the swapchain is made,
+  one line in the game's log: the surface's formats and colour spaces, and whether HDR10 (ST 2084) and scRGB (extended
+  linear sRGB) are offered -- `[RSX vulkan] the display: N surface format(s) (format/colour space: ...); HDR10 (ST 2084)
+  offered|not offered, scRGB (extended linear sRGB) offered|not offered -- presented in sRGB`.
+- **Nothing presented changes:** the swapchain's format is chosen as before -- an 8-bit UNORM format in the sRGB colour
+  space first; an HDR or extended colour space is only reported. Offscreen there is no surface: no line.
+- The patch series: 180 patches, applied cleanly to the pinned revision in a fresh clone (the backend identical to the
+  working copy). beta7-graphics has its own runtime working copy (build/ps3recomp-b7g, branch beta7-graphics of the
+  runtime's repository), so beta.6's builds keep theirs.
+- **Verified offscreen** [M]: the test installation rebuilt with it (the package's runtime holds the patch); the
+  castle front's still drive ran, no Vulkan error, and no report line (no surface offscreen, as intended). On a
+  display: pending the owner's approval of a short on-screen run (the line itself is what a window adds).

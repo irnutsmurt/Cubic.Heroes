@@ -1,0 +1,71 @@
+From e6b0d40e3dc46482cee78b11ab9d736a7195f6b0 Mon Sep 17 00:00:00 2001
+From: giteaguy <73799093+irnutsmurt@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 01:59:27 -0800
+Subject: [PATCH] rsx_vulkan_backend: the display's HDR capability reported --
+ its surface formats and colour spaces, once (beta.7; sRGB presented as
+ before)
+
+---
+ libs/video/rsx_vulkan_backend.c | 32 +++++++++++++++++++++++++++++---
+ 1 file changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 18265c0..4a6ba12 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -2355,6 +2355,26 @@ static int vk_create_swapchain(void)
+             return -1;
+         }
+     }
++    /* dotheroes beta.7: the display's capability for HDR, reported once (beta.8 adds the output): the formats and
++     * colour spaces the surface lists -- with VK_EXT_swapchain_colorspace, the HDR and extended ones it offers */
++    {
++        static int reported;
++        if (!reported) {
++            reported = 1;
++            int hdr10 = 0, scrgb = 0;
++            char line[1024];
++            size_t at = 0;
++            for (u32 i = 0; i < nf && at + 48 < sizeof line; i++) {
++                const VkColorSpaceKHR cs = fmts[i].colorSpace;
++                hdr10 |= cs == VK_COLOR_SPACE_HDR10_ST2084_EXT;
++                scrgb |= cs == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
++                at += (size_t)snprintf(line + at, sizeof line - at, "%s%d/%d", i ? " " : "", (int)fmts[i].format, (int)cs);
++            }
++            fprintf(stderr, "[RSX vulkan] the display: %u surface format(s) (format/colour space: %s); HDR10 (ST 2084) "
++                            "%s, scRGB (extended linear sRGB) %s -- presented in sRGB\n", nf, line,
++                    hdr10 ? "offered" : "not offered", scrgb ? "offered" : "not offered");
++        }
++    }
+     /* UNORM, not SRGB: the offscreen target holds the guest's values as-is. In the sRGB colour space (the game's
+      * picture): a surface lists a format once per colour space it offers, and an HDR or extended one is not it. */
+     VkSurfaceFormatKHR fmt = fmts[0];
+@@ -6239,16 +6259,22 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+         PFN_vkEnumerateInstanceExtensionProperties en = (PFN_vkEnumerateInstanceExtensionProperties)
+             pvkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
+         u32 have = 0;
+-        if (level > 0 && en && en(NULL, &have, NULL) == VK_SUCCESS && have && have < 512) {
++        /* dotheroes beta.7: VK_EXT_swapchain_colorspace (a window's only): the surface then lists the colour spaces
++         * it offers beyond sRGB -- the HDR capability report below; the swapchain's choice stays sRGB */
++        int csp = 0;
++        if ((level > 0 || s_vk.windowed) && en && en(NULL, &have, NULL) == VK_SUCCESS && have && have < 512) {
+             VkExtensionProperties* ep = (VkExtensionProperties*)calloc(have, sizeof *ep);
+             if (ep && en(NULL, &have, ep) == VK_SUCCESS)
+-                for (u32 i = 0; i < have; i++)
+-                    if (!strcmp(ep[i].extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) dbg = level;
++                for (u32 i = 0; i < have; i++) {
++                    if (level > 0 && !strcmp(ep[i].extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) dbg = level;
++                    if (s_vk.windowed && !strcmp(ep[i].extensionName, "VK_EXT_swapchain_colorspace")) csp = 1;
++                }
+             free(ep);
+         }
+         u32 n = 0;
+         if (s_vk.windowed) for (u32 i = 0; i < s_vk.inst_ext_count; i++) exts2[n++] = s_vk.inst_exts[i];
+         if (dbg) exts2[n++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
++        if (csp) exts2[n++] = "VK_EXT_swapchain_colorspace";
+         ci.enabledExtensionCount = n;
+         ci.ppEnabledExtensionNames = n ? exts2 : NULL;
+         const char* v = getenv("PS3RECOMP_VK_VALIDATION");
+-- 
+2.56.0.windows.3
+
