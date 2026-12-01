@@ -157,13 +157,13 @@ class SweepCheck(unittest.TestCase):
         """beta.7 (issue #20): the constant-colour blends and pitched compressed mipmaps each map draws ([vk-census])"""
         chunk(self.ev, 0, ["M_A", "M_B"],
               extra="[vk-census] t=130.0 constant-colour-blend factors 8001/8002 8001/8002 target format 0B "
-                    "fp 00000000000000aa\n"
+                    "colour 38003800/38003800 fp 00000000000000aa\n"
                     "[vk-census] t=130.5 pitched-compressed-mipmapped 512x832 levels 10 format A8 pitch 2048 "
                     "at 0:0CB55900\n")
         rc, out = check(self.ev)
         self.assertEqual(rc, 0, out)
         self.assertIn("census: constant-colour blends on 1 maps, pitched compressed mipmaps on 1 maps:", out)
-        self.assertIn("M_B: constant-colour-blend factors 8001/8002 8001/8002 target format 0B; "
+        self.assertIn("M_B: constant-colour-blend factors 8001/8002 8001/8002 target format 0B colour 38003800/38003800; "
                       "pitched-compressed-mipmapped 512x832 levels 10 format A8 pitch 2048", out)
 
     def test_audio_per_map(self):

@@ -316,7 +316,7 @@ def check(a):
             if m:
                 kinds.setdefault(current or "(start)", set()).add(f"{m.group(1)} {m.group(2)}/{m.group(3)}")
                 continue
-            m = re.search(r"\[vk-census\] t=[\d.]+ (constant-colour-blend factors \S+ \S+ target format \w+|"
+            m = re.search(r"\[vk-census\] t=[\d.]+ (constant-colour-blend factors \S+ \S+ target format \w+(?: colour \S+)?|"
                           r"pitched-compressed-mipmapped \d+x\d+ levels \d+ format \w+ pitch \d+)", ln)
             if m:
                 census.setdefault(current or "(start)", set()).add(m.group(1))
