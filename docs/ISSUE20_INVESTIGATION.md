@@ -1,8 +1,9 @@
 # Issue #20: the temples' missing flowing water and lava, and the Flame Temple's blinding light
 
-The investigation and technical review the owner asked for (2026-12-01): no correction is implemented. [M] measured on
-this project's Windows PC (RTX 3070), [C] read in the code. The pictures (game output) were sent to the owner privately
-and are never in the repository; the diagnostic builds and scripts named below are local and never committed.
+The investigation and technical review the owner asked for (2026-12-01); the corrections, approved after it, are in
+section 11. [M] measured on this project's Windows PC (RTX 3070), [C] read in the code. The pictures (game output) were
+sent to the owner privately and are never in the repository; the diagnostic builds and scripts named below are local and
+never committed.
 
 ## 1. Summary
 
@@ -132,7 +133,7 @@ defaults and with every enhancement on (texture filtering 16x, shadow detail Hig
 touches the blend constants or the runtime's texture layout, and none hides either defect: the corrections belong in
 beta.7 on their own, beside the enhancements.
 
-## 8. Proposed corrections (none implemented)
+## 8. Proposed corrections (as reviewed; implemented in section 11)
 
 1. **A: record the blend colour.** The constant colour the game and asp set (asp's state call and the game's own
    cellGcmSetBlendColor) kept in each record's render state, and the blend constants set from it in both places the
@@ -166,3 +167,70 @@ conceals anything.
 
 None expected for either correction: A sets a value the renderer already sets per draw; B reads the same texture
 sizes from the right offsets.
+
+## 11. The corrections (beta.7, branch beta7-issue20) [M, C]
+
+The owner approved both corrections for beta.7 (2026-12-01). On the branch beta7-issue20 (on main, like the other beta.7
+branches; local, nothing merged or pushed), each its own commit:
+
+| Commit | What |
+|---|---|
+| e292c58 | Tests: the map sweep's census of constant-colour blends and pitched compressed mipmaps |
+| 214f7e2 | Correction A: the blend colour recorded (asp's blend setter, libgcm's cellGcmSetBlendColor) as the RSX's two words, read by the target's format (half floats on the 16-bit float scene target, ARGB8 otherwise) at both blend-constant sites |
+| 96f65e4 | Correction B: ps3recomp patch 0181 -- a linear compressed image's levels keep the pitch; each block row copied at its own width; the runtime's unit test extended (DXT1, DXT3, DXT5) |
+| 5ca5595 | Tests: two RPCS3 reference scenes, the Flame Temple's entrance and the Aqua Temple's pool (statistics where they animate) |
+
+**The census** (the 166-map sweep, v1.00, the corrected installation):
+- constant-colour blends on **15 maps**: the water and lava of every temple that has them (D_1_1_1; D_4_1_1, D_4_1_2,
+  D_4_2; D_5_1_1-3), two caves (D_60_13, D_60_14) and six tower floors (D_7_1_1, 2, 4, 5, 7; D_7_2_4). Every one with
+  the colour the game sets for dungeon water, 0.5 in each component (half floats 0x3800) -- recorded, not assumed;
+- pitched compressed mipmaps on **10 maps**: the two flame images (448x768, 512x832) in the castle (D_20_1, D_20_9,
+  Field_50), the Flame Temple's first two floors, the tower (D_7_1_5, D_7_2_5) and the ending (Field_91); a 192x192
+  image (D_7_2_5) and two on Field_3 (256x800, 288x768); and the loading screen's picture (UserInterface/Load),
+  1280x720 DXT3 with 11 levels, whose pitch is its first level's row: that level, the one a frame of 720p or more
+  draws, is read as before.
+
+**The proofs:**
+- **The runtime's unit test:** the new DXT1/3/5 cases fail 10 checks on the old layout and pass on the new; the same
+  images without the flag pack as before; the existing uncompressed cases unchanged.
+- **The byte ranges:** the flame images' source range (the texture cache's key and change hash take it from the same
+  layout) is now their pitched extent, 856,064 and 689,920 bytes (packed, before: 568,064 and 458,848).
+- **Each correction alone:** a development build with A only (beta.6's runtime): the Aqua pool passes its reference,
+  the Flame entrance fails it as beta.6 does -- the two are independent.
+- **The RPCS3 reference scenes** (a v1.00 development build of 96f65e4, the qualification's settings): all seven pass
+  -- the five existing ones (the dungeon door in 2 of 3 runs: the third's glare an enemy standing under its lamp, as
+  its moving enemies can; its checks unchanged) and the two new: the Flame entrance's fire 0.86 against RPCS3's 0.77
+  (beta.6: 2.47), its bloom over 1 on 0.2% of pixels (with A alone, B's defect still there: 9.0%); the Aqua pool's
+  mean 0.109 against RPCS3's 0.109 (beta.6: 0.074), its maximum 0.42 against 0.43.
+- **The map sweep:** 166 of 166 maps arrived; 0 pipelines met unprepared; 0 translations compiled in play; B-007's
+  known draw only.
+- **The gallery** (the corrected installation against the released beta.6, both versions, 720p; the stills compared
+  with the variation of each run's own two stills a second apart): the fields' water (the castle front, Field_1, 5, 2),
+  the castle hall and grounds, the tower and the first temple unchanged; the Flame entrance's glare gone and the Aqua
+  pool's water there; Field_3 differs by its camera (its enemies push the hero; beta.6's own two stills differ as
+  much). At 4K, both versions against beta.6's 4K: the same -- every other map within its own stills' variation (the
+  tower's floor 1.08 levels against 0.49-0.55 on v1.01: the torches' flicker over the whole room, no surface changed),
+  the Flame entrance 14-16 levels apart (its glare gone), the Aqua pool 3 (its water). At 1440p the fire and the water
+  as at 720p.
+- **The Flame entrance's debris:** the gallery's stills there, reached by a developer warp, show dark cubes and smoke
+  over the floor's burn mark -- in beta.6 and the corrected build alike, so not from the corrections. They come with
+  the warp's arrival (the temple's entry events run after a warp), not with the room: from the reference save, RPCS3
+  shows neither in 35 s and the corrected build neither in 45 s, its fire as RPCS3's throughout. RPCS3 has no warp,
+  so the arrival itself is not compared.
+
+**Performance** [M, RTX 3070, v1.01, uncapped, held placement, 20 s a scene; A/B alternating, two rounds at 720p and
+three at 4K]: the held scenes' mean frame time (ms), and in the castle row each run's native GPU time a frame over
+the whole run (ms) --
+
+| | beta.6 | the corrections |
+|---|---|---|
+| 720p, castle front | 4.01, 3.96; GPU 0.58 | 3.96, 3.92; GPU 0.58 |
+| 720p, Flame entrance | 10.16, 10.11 | 10.23, 10.03 |
+| 720p, Aqua entrance | 3.37, 3.36 | 3.34, 3.34 |
+| 4K, castle front | 3.94, 3.97, 4.05; GPU 1.45, 1.39, 1.38 | 3.95, 3.92, 3.91; GPU 1.41, 1.47, 1.34 |
+| 4K, Flame entrance | 10.14, 10.30, 10.13 | 10.39, 10.30, 10.03 |
+| 4K, Aqua entrance | 3.34, 3.39, 3.37 | 3.33, 3.34, 3.33 |
+
+No change beyond the runs' own spread. Frames over 16.7 ms: at 720p one in each run's Flame entrance, both builds;
+at 4K in the Flame entrance beta.6 2, 2, 1 and the corrections 31, 3, 2 -- the 31 one burst of 1.4 s, 7 s into one
+run's held scene, not repeated in the two runs after it; the castle front and the Aqua entrance none.
