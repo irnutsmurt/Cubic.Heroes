@@ -4832,9 +4832,45 @@ static bool skip_fp(uint64_t hash)
     return false;
 }
 
+// beta.7 (issue #20): the tests' census (the compile log only) of the two kinds of draw issue #20 found drawn wrongly
+// -- a blend with the constant colour, and a sampled compressed image with the linear-layout flag and mip levels (its
+// lower levels at the pitch register's row pitch) -- each logged when first met and again when met after a second
+// unseen, so a map change (its load is longer) logs every map that draws one: tests/map_sweep.py check, per map
+void census(const Rec* r)
+{
+    if (!compile_log() || !r->fp) return;
+    static std::unordered_map<uint64_t, double> last;
+    const double now = compile_clock();
+    auto due = [&](uint64_t k) { auto it = last.find(k); const bool d = it == last.end() || now - it->second > 1.0; last[k] = now; return d; };
+    const State& st = r->st;
+    const Raster& ra = st.raster;
+    auto cc = [](uint32_t f) { return f >= 0x8001u && f <= 0x8004u; };
+    if (ra.blend && (cc(ra.blend_sf_rgb) || cc(ra.blend_df_rgb) || cc(ra.blend_sf_a) || cc(ra.blend_df_a))) {
+        const uint64_t k = r->fp->hash ^ (uint64_t)ra.blend_sf_rgb << 48 ^ (uint64_t)ra.blend_df_rgb << 32 ^
+                           (uint64_t)(st.surface.color_format & 0x1Fu) << 24 ^ 0xC0105EB1E4Dull;
+        if (due(k))
+            fprintf(stderr, "[vk-census] t=%.3f constant-colour-blend factors %04X/%04X %04X/%04X target format %02X fp %016llx\n",
+                    now, ra.blend_sf_rgb, ra.blend_df_rgb, ra.blend_sf_a, ra.blend_df_a, st.surface.color_format & 0x1Fu,
+                    (unsigned long long)r->fp->hash);
+    }
+    const uint32_t sampled = rsx_fp_texture_units(r->fp->bytes.data(), (uint32_t)r->fp->bytes.size());
+    for (uint32_t u = 0; u < 16; u++) {
+        const Texture& tx = st.tex[u];
+        const uint32_t base = tx.format & 0x9Fu;
+        if (!(sampled >> u & 1) || !st.samp[u].enable || !(tx.format & 0x20u) || base < 0x86u || base > 0x88u ||
+            tx.mipmap < 2 || tx.cubemap || tx.dimension == 3)
+            continue;
+        const uint64_t k = (uint64_t)tx.location << 63 ^ (uint64_t)tx.offset << 16 ^ tx.format ^ 0x7E1D0C0Dull << 32;
+        if (due(k))
+            fprintf(stderr, "[vk-census] t=%.3f pitched-compressed-mipmapped %ux%u levels %u format %02X pitch %u at %u:%08X\n",
+                    now, tx.width, tx.height, tx.mipmap, tx.format, tx.pitch, tx.location, tx.offset);
+    }
+}
+
 void asp_draw(const Rec* r)
 {
     AspProf prof;
+    census(r);
     Batch& b = batch(r->frame);
     wait_for(b, r);
     if (!s_bfull_redo) {   // B-006: a draw recorded again -- its clears were in its first batch
