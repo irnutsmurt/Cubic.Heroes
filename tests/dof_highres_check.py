@@ -28,6 +28,14 @@ in-focus centre compared with the 720p frames:
       softened slightly, a 4-level halo band in the transition, the stripes put back (the frames without the copy) --
       each must be caught, so the items can fail.
 Pictures for review (with --keep): the foreground at 1:1 with and without, and the amplified differences from 720p.
+
+NOT MEASURABLE ON THIS HARDWARE (beta.7 integration): a size above 720p whose drive ran to its end, but whose frame
+captures did not keep up (the drive's "no whole frame" lines: every frame dumped at the full size, too slow on this
+machine) so that fewer than four still frames were saved, is reported as not measurable here -- its comparisons are
+not made, and the result is neither PASS nor FAIL: the last line says which sizes were not validated, and the exit
+status is 3 (0 PASS, 1 FAIL). It is never a pass for those sizes. 720p (the reference) and the sizes given in
+--required-sizes are never "not measurable": a missed precondition there is a FAIL (the Windows qualification requires
+3840x2160 this way).
 Not a judgement by itself: the pictures and the moving frames are looked at too.
 
   py -3 tests/dof_highres_check.py --install <Cubic.Heroes> [--sizes 1920x1080,2560x1440,3840x2160] [--keep]
@@ -77,13 +85,13 @@ def run(install, size, area, tag, secs):
 
 
 def outcome(d):
-    """(drive done?, area copies made, the stills, the moving frames)"""
+    """(drive done?, area copies made, the stills, the moving frames, the captures the drive missed)"""
     log = open(os.path.join(d, "drive.log"), encoding="utf-8", errors="replace").read() if d else ""
     rep = open(os.path.join(d, "ppfx_report.txt"), encoding="utf-8", errors="replace").read() if d else ""
     m = re.search(r"native area_copies (\d+)", rep)
     shots = sorted(glob.glob(os.path.join(d, "drive", "*.png"))) if d else []
     return ("[drive] done" in log, int(m.group(1)) if m else -1, [p for p in shots if "-still" in p],
-            [p for p in shots if "-move" in p])
+            [p for p in shots if "-move" in p], len(re.findall(r"shot \S+: no whole frame", log)))
 
 
 def energy(im):
@@ -196,9 +204,13 @@ def main():
     ap.add_argument("--secs", type=int, default=240)
     ap.add_argument("--keep", help="a folder for the pictures")
     ap.add_argument("--no-self-check", action="store_true", help="skip the injected faults' check")
+    ap.add_argument("--required-sizes", default="", help="sizes that must be measured here: their missed precondition "
+                                                         "is a FAIL, never 'not measurable' (e.g. 3840x2160 on Windows)")
     a = ap.parse_args()
     install = os.path.abspath(a.install)
+    required = {s.strip() for s in a.required_sizes.split(",") if s.strip()}
     fails, notes = [], []
+    unmeasurable = {}   # size -> why its comparisons could not be made on this machine
 
     def check(ok, what):
         print(("PASS: " if ok else "FAIL: ") + what, flush=True)
@@ -210,9 +222,14 @@ def main():
         for area in (1, 0):
             d = run(install, size, area, f"dofhr-{size}-a{area}", a.secs)
             runs[(size, area)] = (d,) + outcome(d)
-            ok, n, stills, moves = runs[(size, area)][1:]
-            check(ok and len(stills) >= 4, f"{size}, copy {'on' if area else 'off'}: the drive ran ({len(stills)} still "
-                                            f"frames, {len(moves)} moving){'' if d else ' -- no run directory'}")
+            ok, n, stills, moves, missed = runs[(size, area)][1:]
+            what = (f"{size}, copy {'on' if area else 'off'}: the drive ran ({len(stills)} still frames, {len(moves)} "
+                    f"moving{f'; {missed} captures missed' if missed else ''}){'' if d else ' -- no run directory'}")
+            if ok and len(stills) < 4 and missed and size != "1280x720" and size not in required:
+                unmeasurable.setdefault(size, []).append(what)
+                print(f"NOT MEASURABLE: {what} -- the frame captures did not keep up on this machine", flush=True)
+            else:
+                check(ok and len(stills) >= 4, what)
     ref = [Image.open(p).convert("RGB") for p in runs[("1280x720", 0)][3]]
     if not ref:
         print("FAIL: no 720p frames")
@@ -226,6 +243,9 @@ def main():
     check(bool(most) and max(most) <= 1, f"1280x720: the static region with the switch on and off differs by at most "
                                          f"{max(most) if most else '-'} level(s) (the run-to-run variation: at most 1)")
     for size in [s.strip() for s in a.sizes.split(",") if s.strip()]:
+        if size in unmeasurable:
+            print(f"NOT MEASURABLE: {size}: its comparisons not made -- not validated on this hardware", flush=True)
+            continue
         on, off = runs[(size, 1)], runs[(size, 0)]
         check(on[2] > 0 and off[2] == 0, f"{size}: area copies made with it on ({on[2]}), none off ({off[2]})")
         ims = {k: [Image.open(p).convert("RGB") for p in r[3]] for k, r in (("on", on), ("off", off))}
@@ -263,8 +283,16 @@ def main():
         for r in runs.values():
             if r[0]:
                 shutil.rmtree(r[0], ignore_errors=True)
-    print("dof highres:", "PASS" if not fails else f"FAIL ({len(fails)})", flush=True)
-    return 0 if not fails else 1
+    if fails:
+        print(f"dof highres: FAIL ({len(fails)})" + (f"; not measurable here: {', '.join(sorted(unmeasurable))}"
+                                                     if unmeasurable else ""), flush=True)
+        return 1
+    if unmeasurable:
+        print(f"dof highres: NOT MEASURABLE ON THIS HARDWARE at {', '.join(sorted(unmeasurable))} -- those sizes not "
+              f"validated (not a pass); the other sizes PASS", flush=True)
+        return 3
+    print("dof highres: PASS", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
