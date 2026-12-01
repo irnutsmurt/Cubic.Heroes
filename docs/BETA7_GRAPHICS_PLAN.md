@@ -901,4 +901,11 @@ ao100-crop-house, -temple, -pillars, -field5.
   G1's reworked check (43/43): PASS. The settings unit tests (25, 1 skipped): PASS.
 - **The defaults cost nothing:** the gameplay totals above at the baseline, the shadow maps as before (1024, 1536,
   2048, 3072), no ao section.
-- The RPCS3 reference scenes and the map sweep at the defaults: below.
+- **The map sweep at the defaults** (d5078cf, the installation's v1.00 build): 166 of 166 maps arrived; no pipeline
+  met unprepared; no translation compiled in play; music on every map; B-007's known draw only -- as at 649b72c.
+- **The RPCS3 reference scenes at the defaults** (a development build of d5078cf over the v1.00 lift, D24): the
+  dungeon door, the corridor, the king's close-up and the editor within the accepted figures at the first run. The
+  entry hall was within them on its third: its first two stopped the hero 0.22 and 0.33 units short of the reference's
+  camera (-47.42 and -47.53 against -47.2; the drive's walk has a 0.25-unit tolerance), and the floor's reflection
+  and the frame then differ wholesale (74% of the combined buffer). At the reference's camera (-47.20, as at 649b72c)
+  it is within. The scene's drive, not the rendering: its placement could be made exact (a follow-up).
