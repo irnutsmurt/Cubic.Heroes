@@ -4109,6 +4109,22 @@ constexpr int kAoOn = 100;
 std::atomic<int> s_ao_strength{ -1 };   // percent; 0 off
 std::atomic<uint64_t> s_ao_switches{ 0 };
 struct AoCfg { int on = -1; float strength = 0, radius = 0.10f, fov = 30.0f, bias = 0.15f; int samples = 12, view = 0, half = 1; };
+// The occlusion pass reads the depth a quarter of a full-resolution texel in: at half resolution its pixel centres, and
+// its neighbour reads one full-resolution texel away, fall exactly on the boundary between two depth texels, where a
+// NEAREST read takes whichever texel the GPU's rounding gives -- on NVIDIA it flipped across the image, so flat ground
+// was rebuilt with steps and shaded in bands (beta.7 review). DOTHEROES_AO_NUDGE=<full-resolution texels, under 0.5>
+// (development): another offset; 0 reads on the boundaries as before, for comparisons.
+constexpr float kAoNudge = 0.25f;
+float ao_nudge()
+{
+    static float n = -1.0f;
+    if (n < 0.0f) {
+        const char* e = getenv("DOTHEROES_AO_NUDGE");
+        n = e && *e ? (float)atof(e) : kAoNudge;
+        if (!(n >= 0.0f && n < 0.5f)) n = kAoNudge;
+    }
+    return n;
+}
 AoCfg& ao_cfg()
 {
     static AoCfg c;
@@ -4166,7 +4182,8 @@ const char* const kAoVs =
     "    o.uv = p; o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0); return o;\n"
     "}\n";
 // fp_constants[0] = (1/w, 1/h, w, h); [1] = (tan(fovY/2), tan(fovX/2), radius in pixels, strength);
-// [2] = (bias, samples, blur direction, blur step); fp_alpha unused
+// [2] = (bias, samples, blur direction, blur step); fp_alpha.x the occlusion pass's depth-read offset (full-resolution
+// texels, ao_nudge)
 const char* const kAoPrefix =
     "Texture2D    rsx_tex[16] : register(t0);\n"
     "SamplerState rsx_samp[16] : register(s0);\n"
@@ -4174,7 +4191,7 @@ const char* const kAoPrefix =
     "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n";
 const char* const kAoOccPs =
     "float lin(float z) { return 1.0 / max(1.0 - z, 1e-7); }\n"
-    "float dep(float2 uv) { return rsx_tex[0].SampleLevel(rsx_samp[0], uv, 0).r; }\n"
+    "float dep(float2 uv) { return rsx_tex[0].SampleLevel(rsx_samp[0], uv + fp_alpha.x * fp_constants[0].xy, 0).r; }\n"
     "float3 pos(float2 uv, float L) { float2 n = uv * 2.0 - 1.0;\n"
     "    return float3(n.x * fp_constants[1].y * L, -n.y * fp_constants[1].x * L, L); }\n"
     "float3 posat(float2 uv) { return pos(uv, lin(dep(uv))); }\n"
@@ -4451,7 +4468,7 @@ void ao_before_ppfx(Batch& b, const Rec* r)
     const float w = (float)scene->w, h = (float)scene->h;
     const float ty = tanf(cf.fov * 0.5f * 3.14159265f / 180.0f), tx = ty * w / h;
     float c[16] = { 1.0f / w, 1.0f / h, w, h, ty, tx, cf.radius * h, ao_strength_now() / 100.0f,
-                    cf.bias, (float)cf.samples, 0.0f, h > 720.0f ? h / 720.0f : 1.0f, 0, 0, 0, 0 };
+                    cf.bias, (float)cf.samples, 0.0f, h > 720.0f ? h / 720.0f : 1.0f, ao_nudge(), 0, 0, 0 };
     const bool pair = ao_pair_wanted();
     if (pair) ao_readback(b, scene, "pre");
     mark(b, kSectCopy);

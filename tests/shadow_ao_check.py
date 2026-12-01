@@ -5,7 +5,11 @@ on an installed game (--install), offscreen, at --size, two runs.
      - the drive ran; the menu saved DOTHEROES_SHADOW_DETAIL=high and DOTHEROES_SHADOW_OCCLUSION=on;
      - the renderer's report: one switch each; the shadow maps made at the game's size and at twice it, only the
        larger alive at the end; the occlusion drawn (runs, none failed), its two images alive;
-     - the picture changed on the static ground (the trees' bases and shadows, the grass), the HUD's text not at all.
+     - the picture changed where shadows and occlusion belong -- the trees' bases, where they meet the ground (contact
+       shadows) -- by at least 1.0 grey level; the open ground below them (flat, nothing near it to occlude it) by at
+       most 0.2 (false occlusion on flat ground: the beta.7 review's banding on NVIDIA gave 0.45-0.75 there); the
+       HUD's text not at all. The whole static ground's change is reported, not checked (its old 0.5 floor, over a
+       region mostly open ground, was met only with that banding).
   B. tests/scripts/shadow_ao_off.drive from those saved settings (persistent: the game starts with High and On):
      three frames; the menu (Shadow detail left: Standard; Ambient occlusion left: Off); three frames. Checks:
      - the drive ran; the game started with both (its log); the menu saved standard and off;
@@ -34,6 +38,8 @@ import launcher_dof_setting as setting  # noqa: E402
 KEYS = {"DOTHEROES_SHADOW_DETAIL": "standard", "DOTHEROES_SHADOW_OCCLUSION": "off"}
 SCENE = (40, 320, 1240, 600)      # the static ground below the water: the trees' bases and shadows, the hero's feet,
                                   # the grass (the game's 1280x720 pixels; the water above changes every frame)
+CONTACT = (40, 320, 1240, 390)    # its upper band: the trees' bases where they meet the ground, their shadows
+OPEN = (40, 390, 1240, 600)       # the rest: open flat ground and grass, nothing near it to occlude it
 HUD = (96, 58, 300, 112)          # the LIFE and MAGIC labels
 
 
@@ -139,9 +145,12 @@ def main():
           f"(on: drawn at half resolution, its two images alive)")
     sa, so = shots(da, "start"), shots(da, "on")
     if sa and so:
-        ch = sum(mean_diff(x, y, SCENE) for x, y in zip(sa, so)) / min(len(sa), len(so))
-        check(ch >= 0.5, f"A: the static ground changed (the trees' bases and shadows, the grass): mean {ch:.2f} levels "
-                         f"(at least 0.5)")
+        def change(region):
+            return sum(mean_diff(x, y, region) for x, y in zip(sa, so)) / min(len(sa), len(so))
+        ct, op = change(CONTACT), change(OPEN)
+        check(ct >= 1.0, f"A: contact shadows -- the trees' bases changed by {ct:.2f} levels (at least 1.0)")
+        check(op <= 0.2, f"A: no false occlusion -- the open flat ground changed by {op:.2f} levels (at most 0.2)")
+        print(f"     (the whole static ground: {change(SCENE):.2f} levels; reported, not checked)", flush=True)
         worst, n = hud_text_diff(sa[0], so[0])
         check(n > 50 and worst <= 2, f"A: the HUD's text unchanged: {n} opaque pixels, the largest difference {worst}")
     else:

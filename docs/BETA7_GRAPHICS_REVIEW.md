@@ -117,7 +117,10 @@ The enhancements render alike on both versions.
 - **Ambient occlusion:**
   - its field of view (30 degrees) was measured indoors; outdoors it is an approximation (the fields may use another
     camera);
-  - at 100% it also darkens flat ground slightly (about 0.5-1 level of 255);
+  - as reviewed, at 100% it also darkened flat ground slightly (about 0.5-1 level of 255) -- corrected in the
+    integration: that was a defect on NVIDIA (the half-resolution occlusion read the depth exactly on texel boundaries, and the GPU's
+    rounding there flipped across the image, rebuilding flat ground with steps); its reads are now a quarter texel in,
+    and shadow_ao_check checks the open ground (at most 0.2 levels) and the trees' contact shadows (at least 1.0);
   - its passes are compiled the first time it is turned on (a one-off pause possible then);
   - on the Vega 8 it costs 1.5 ms at 720p and 2.9 ms at 1080p: at 1080p with it the frame is 15.6 ms, close to the
     60 fps budget; a desktop option in practice.
