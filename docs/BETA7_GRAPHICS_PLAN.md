@@ -695,8 +695,18 @@ reference):
 | 1920x1080 | 1.25 ms (1536) | 1.25 ms (2048) | 1.31 ms (4096) |
 | 2560x1440 | 1.41 ms (2048) | 1.40 ms (2048) | 1.52 ms (4096) |
 
-- x4's cost is in the scene's draws (the depth-only pass at 16 times the pixels). Vega 8: requested from the Linux
-  instance.
+- x4's cost is in the scene's draws (the depth-only pass at 16 times the pixels).
+- **Vega 8** [M] (the Linux instance, 58da4f6, v1.00 release configuration, RADV; the frame's GPU time against x1):
+
+  | | x1 | x2 | x4 |
+  |---|---|---|---|
+  | 1280x720 | 8.82 ms | +0.36 ms | +2.78 ms |
+  | 1920x1080 | 12.88 ms | +0.50 ms | +3.27 ms (16.2 ms: the edge of 60 fps) |
+  | 2560x1440 | 18.19 ms | -0.06 ms (2048 already) | +2.92 ms |
+
+  No image replaced in any run. x4 costs 25-70 times the RTX 3070's here.
+- **Assessment:** x2 removes most of the shadow-map steps for nothing measurable on the RTX 3070 and 0.4-0.5 ms on the
+  Vega 8; x4 adds little more to the picture (the trees' error 4.08 -> 3.97) for about 3 ms on the Vega 8.
 - Images (game-derived, kept privately outside the repository): g6/look/cmp-field-hero-720, cmp-field-trees-720,
   f720-diff-s1-s4-x8.
 
@@ -806,6 +816,17 @@ hall; the same frame before and after the occlusion, the scene before the post-e
 | full resolution | 0.31 ms | 0.50 ms | 0.95 ms | 2.33 ms |
 
 - With it off, the totals are the baseline (1.17 / 1.22 / 1.41 / 2.47 ms) and no section is recorded.
-- Vega 8: requested from the Linux instance.
+- **Vega 8** [M] (the Linux instance, 58da4f6, RADV; AO's own time, and the frame's total with it; off: 8.82 / 12.88 /
+  18.19 ms):
+
+  | | 720p | 1080p | 1440p |
+  |---|---|---|---|
+  | half resolution | 1.54 ms (9.75) | 2.88 ms (15.62) | 5.06 ms (23.10) |
+  | full resolution | 3.03 ms (10.82) | 6.52 ms (19.16) | 12.53 ms (30.79) |
+
+  All three passes build on RADV; no run failed. At half resolution 720p and 1080p stay within 60 fps (1080p close to
+  the limit); full resolution at 1080p does not. About 10-15 times the RTX 3070's figures.
+- **After the AO commit, with it off:** the settings tests, the launcher's settings, the depth of field's strength,
+  texture filtering and G1's reworked check (43/43) PASS.
 - Images (game-derived, kept privately outside the repository): g6/look/ao-<scene>-sheet-aoh (off, 50%, 150%, the
   occlusion alone), ao-crop-pillars, ao-crop-castle, ao-crop-hall, aotune-*-grid, aocal-darkening.
