@@ -7,8 +7,12 @@ at each of --sizes:
   - tests/scripts/scaling_sharp.nav and scaling_smooth.nav: the Scaling row (Smooth) to Sharp (whole pixels) and back,
     DOTHEROES_SCALING saved as sharp, then smooth;
   - tests/scripts/texfilter_16.nav and texfilter_game.nav: the Texture filtering row (G5; Game default) right through
-    2x, 4x, 8x to 16x anisotropic, then on round to Game default: DOTHEROES_TEXTURE_FILTERING saved as 16, then game.
-The installation starts and ends at the defaults (100, smooth, game); nothing else of it changes.
+    2x, 4x, 8x to 16x anisotropic, then on round to Game default: DOTHEROES_TEXTURE_FILTERING saved as 16, then game;
+  - tests/scripts/shadow_high.nav and shadow_standard.nav: the Shadow detail row (G6a; Standard) to High and back,
+    DOTHEROES_SHADOW_DETAIL saved as high, then standard;
+  - tests/scripts/ao_on.nav and ao_off.nav: the Ambient occlusion row (G6b; Off; the row below Shadow detail) to On
+    and back, DOTHEROES_SHADOW_OCCLUSION saved as on, then off.
+The installation starts and ends at the defaults (100, smooth, game, standard, off); nothing else of it changes.
 
   py -3 tests/launcher_dof_setting.py --install <Cubic.Heroes> [--launcher <the launcher to test>] [--sizes ...]
 """
@@ -62,7 +66,8 @@ def main():
             fails.append(what)
 
     subprocess.run([worker(install), "--worker", "settings", "--install", install, "--set", f"{KEY}=100", "--set",
-                    "DOTHEROES_SCALING=smooth", "--set", "DOTHEROES_TEXTURE_FILTERING=game"],
+                    "DOTHEROES_SCALING=smooth", "--set", "DOTHEROES_TEXTURE_FILTERING=game", "--set",
+                    "DOTHEROES_SHADOW_DETAIL=standard", "--set", "DOTHEROES_SHADOW_OCCLUSION=off"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     check(saved(install) in ("", "100"), f"the start: {KEY} at the default ({saved(install) or 'not written'})")
     for size in [s.strip() for s in a.sizes.split(",") if s.strip()]:
@@ -77,7 +82,11 @@ def main():
         for name, key, want in (("scaling_sharp", "DOTHEROES_SCALING", "sharp"),
                                 ("scaling_smooth", "DOTHEROES_SCALING", "smooth"),
                                 ("texfilter_16", "DOTHEROES_TEXTURE_FILTERING", "16"),
-                                ("texfilter_game", "DOTHEROES_TEXTURE_FILTERING", "game")):
+                                ("texfilter_game", "DOTHEROES_TEXTURE_FILTERING", "game"),
+                                ("shadow_high", "DOTHEROES_SHADOW_DETAIL", "high"),
+                                ("shadow_standard", "DOTHEROES_SHADOW_DETAIL", "standard"),
+                                ("ao_on", "DOTHEROES_SHADOW_OCCLUSION", "on"),
+                                ("ao_off", "DOTHEROES_SHADOW_OCCLUSION", "off")):
             ok = nav.run(os.path.join(ROOT, "tests", "scripts", name + ".nav"), launcher, install, work, a.timeout, size)
             got = saved(install, key)
             check(ok and got == want, f"{size}: {key} by controller: {want} shown, {got or 'nothing'} saved")

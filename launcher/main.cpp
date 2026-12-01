@@ -4870,6 +4870,8 @@ static void page_settings()
         { "DOTHEROES_SCALING", { { "smooth", "Smooth" }, { "sharp", "Sharp (whole pixels)" } } },   // beta.7 G3
         { "DOTHEROES_TEXTURE_FILTERING", { { "game", "Game default" }, { "2", "2x anisotropic" }, { "4", "4x anisotropic" },
                                            { "8", "8x anisotropic" }, { "16", "16x anisotropic" } } },   // beta.7 G5
+        { "DOTHEROES_SHADOW_DETAIL", { { "standard", "Standard" }, { "high", "High" } } },   // beta.7 G6a
+        { "DOTHEROES_SHADOW_OCCLUSION", { { "off", "Off" }, { "on", "On" } } },                              // beta.7 G6b
         { "DOTHEROES_OVERLAY_COMBO", { { "l3r3", "L3 + R3" }, { "selectstart", "Back/Select + Start" },
                                        { "l1r1select", "L1 + R1 + Back/Select" } } },
         { "LAUNCHER_UPDATE_CHANNEL", { { "stable", "Stable releases" }, { "prerelease", "Test releases too" } } },

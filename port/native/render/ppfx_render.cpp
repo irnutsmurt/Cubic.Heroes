@@ -1169,19 +1169,23 @@ bool scalable(uint32_t loc, uint32_t w, uint32_t h)
 }
 float target_scale(uint32_t loc, uint32_t w, uint32_t h) { return s_scale != 1.0f && scalable(loc, w, h) ? s_scale : 1.0f; }
 
-// beta.7 G6 (experimental): the shadow maps' detail, independent of the rendering resolution. DOTHEROES_SHADOW_SCALE=2|4
-// draws the depth-only square targets (the game's shadow maps) at max(the rendering resolution's scale, the factor) of
-// the game's size; 1 (the default) leaves them to the rendering resolution, as before.
+// beta.7 G6a: the shadow maps' detail -- Settings > Graphics > Shadow detail (DOTHEROES_SHADOW_DETAIL: standard, the
+// default and the original, or high), live in the in-game menu. High draws the depth-only square targets (the game's
+// shadow maps) at max(the rendering resolution's scale, 2) of the game's size; standard leaves them to the rendering
+// resolution, as before. A change takes effect at each map's next use: depth_image retires a target of another scale
+// (destroyed once no batch in flight uses it) and makes it again, its clear included (the clear takes the same rule).
+std::atomic<int> s_shadow_detail{ -1 };   // 0 standard, 1 high
+std::atomic<uint64_t> s_shadow_switches{ 0 };
 float shadow_factor()
 {
-    static float f = -1.0f;
-    if (f < 0.0f) {
-        const char* e = getenv("DOTHEROES_SHADOW_SCALE");
-        const int v = e ? atoi(e) : 1;
-        f = v == 2 || v == 4 ? (float)v : 1.0f;
-        if (f > 1.0f) fprintf(stderr, "[ppfx] shadow maps (experimental, DOTHEROES_SHADOW_SCALE): x%d\n", v);
+    int v = s_shadow_detail.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = getenv("DOTHEROES_SHADOW_DETAIL");
+        v = e && !strcmp(e, "high") ? 1 : 0;
+        s_shadow_detail.store(v, std::memory_order_relaxed);
+        if (v) fprintf(stderr, "[ppfx] shadow detail: high (the shadow maps at twice the game's size)\n");
     }
-    return f;
+    return v ? 2.0f : 1.0f;
 }
 float shadow_scale(uint32_t loc, uint32_t w, uint32_t h)
 {
@@ -4051,7 +4055,7 @@ VkPipeline dofmix_pipeline(VkFormat rt)
 }
 
 // ---- beta.7 G6b (experimental): ambient occlusion (docs/BETA7_GRAPHICS_PLAN.md section 22) -------------------------
-// DOTHEROES_AO=<strength %> (0: off, the default -- nothing made, tracked or drawn). Once a frame, on the scene's
+// DOTHEROES_SHADOW_OCCLUSION=<strength %> (0: off, the default -- nothing made, tracked or drawn). Once a frame, on the scene's
 // colour target (the frame-size target most of the frame's depth-tested draws went to), right before the first
 // post-effects draw that samples it -- the scene complete, its depth of field and bloom still to come, the HUD after:
 //   1. the occlusion, from the scene's depth: view-space positions from the depth (1/(1-z) is proportional to the
@@ -4066,15 +4070,23 @@ VkPipeline dofmix_pipeline(VkFormat rt)
 // the occlusion (ao_pre_/ao_post_<frame>.ppm).
 // the defaults: the field of view measured indoors (the temple's walls stand at 90 degrees to its floor at 30), the
 // radius and bias chosen from 0.04-0.12 and 0.10-0.25 on four scenes (docs/BETA7_GRAPHICS_PLAN.md section 22)
+// Settings > Graphics > Ambient occlusion (DOTHEROES_SHADOW_OCCLUSION: off, the default, or on -- kAoOn's strength), live in the
+// in-game menu; a percentage (development) sets the strength itself. Turned off, its images are released (retired:
+// destroyed once no batch in flight uses them) at the next post-effects draw; its pipelines stay (made once).
+constexpr int kAoOn = 100;
+std::atomic<int> s_ao_strength{ -1 };   // percent; 0 off
+std::atomic<uint64_t> s_ao_switches{ 0 };
 struct AoCfg { int on = -1; float strength = 0, radius = 0.10f, fov = 30.0f, bias = 0.15f; int samples = 12, view = 0, half = 1; };
 AoCfg& ao_cfg()
 {
     static AoCfg c;
     if (c.on < 0) {
-        const char* e = getenv("DOTHEROES_AO");
-        const int pc = e ? atoi(e) : 0;
+        const char* e = getenv("DOTHEROES_SHADOW_OCCLUSION");
+        const int pc = !e ? 0 : !strcmp(e, "on") ? kAoOn : !strcmp(e, "off") ? 0 : atoi(e) > 0 ? atoi(e) : 0;
         c.on = pc > 0 ? 1 : 0;
         c.strength = pc / 100.0f;
+        int expect = -1;
+        s_ao_strength.compare_exchange_strong(expect, pc, std::memory_order_relaxed);
         if ((e = getenv("DOTHEROES_AO_RADIUS")) && atof(e) > 0) c.radius = (float)atof(e);
         if ((e = getenv("DOTHEROES_AO_FOV")) && atof(e) > 1) c.fov = (float)atof(e);
         if ((e = getenv("DOTHEROES_AO_BIAS")) && atof(e) >= 0) c.bias = (float)atof(e);
@@ -4082,13 +4094,20 @@ AoCfg& ao_cfg()
         if ((e = getenv("DOTHEROES_AO_VIEW"))) c.view = *e == '1';
         if ((e = getenv("DOTHEROES_AO_HALF"))) c.half = *e != '0';
         if (c.on)
-            fprintf(stderr, "[ppfx] ambient occlusion (experimental, DOTHEROES_AO): strength %d%%, radius %.3f of the "
+            fprintf(stderr, "[ppfx] ambient occlusion (DOTHEROES_SHADOW_OCCLUSION): strength %d%%, radius %.3f of the "
                             "height, fov %.0f, bias %.2f, %d samples, %s resolution%s\n", pc, c.radius, c.fov, c.bias,
                     c.samples, c.half ? "half" : "full", c.view ? ", the occlusion alone (DOTHEROES_AO_VIEW)" : "");
     }
     return c;
 }
-bool ao_on() { return ao_cfg().on > 0; }
+int ao_strength_now()
+{
+    const int v = s_ao_strength.load(std::memory_order_relaxed);
+    if (v >= 0) return v;
+    ao_cfg();
+    return s_ao_strength.load(std::memory_order_relaxed);
+}
+bool ao_on() { return ao_strength_now() > 0; }
 struct AoCand { Img* d = nullptr; uint32_t n = 0; };
 struct AoState {
     bool tried = false, ok = false;
@@ -4098,8 +4117,16 @@ struct AoState {
     Img *a = nullptr, *b = nullptr;
     uint32_t frame = ~0u, done = ~0u;                // the frame the candidates are of; the frame done
     std::unordered_map<Img*, AoCand> cand;
-    uint64_t runs = 0, no_scene = 0, frames_seen = 0;
+    uint64_t runs = 0, no_scene = 0, frames_seen = 0, released = 0;
 } s_ao;
+// AO turned off: its images retired (destroyed once no batch in flight uses them), the frame's candidates forgotten
+void ao_release()
+{
+    for (Img** o : { &s_ao.a, &s_ao.b })
+        if (*o) { s_retired.push_back(*o); stats().n_retired++; *o = nullptr; s_ao.released++; }
+    s_ao.cand.clear();
+    s_ao.frame = ~0u;
+}
 const char* const kAoVs =
     "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
     "VO main(uint id : SV_VertexID) {\n"
@@ -4391,7 +4418,7 @@ void ao_before_ppfx(Batch& b, const Rec* r)
     const AoCfg& cf = ao_cfg();
     const float w = (float)scene->w, h = (float)scene->h;
     const float ty = tanf(cf.fov * 0.5f * 3.14159265f / 180.0f), tx = ty * w / h;
-    float c[16] = { 1.0f / w, 1.0f / h, w, h, ty, tx, cf.radius * h, cf.strength,
+    float c[16] = { 1.0f / w, 1.0f / h, w, h, ty, tx, cf.radius * h, ao_strength_now() / 100.0f,
                     cf.bias, (float)cf.samples, 0.0f, h > 720.0f ? h / 720.0f : 1.0f, 0, 0, 0, 0 };
     const bool pair = ao_pair_wanted();
     if (pair) ao_readback(b, scene, "pre");
@@ -4434,6 +4461,7 @@ void draw(const Rec* r)
     if (!W || !H) { unsupported(r, "no clip"); return; }
     apply_handoffs(b, r);
     if (ao_on()) ao_before_ppfx(b, r);   // beta.7 G6b: the scene complete -- its occlusion, before the post-effects read it
+    else if (s_ao.a || s_ao.b) ao_release();   // turned off: its images released
     Img* t = target_image(sf.color_location[0] ? 1u : 0u, sf.color_offset[0], rt, bpp, W, H);
     if (!t) { unsupported(r, "target image"); return; }
     // beta.7 G2: the depth of field's composite -- the draw into the frame's own target that samples it -- skipped
@@ -7960,17 +7988,22 @@ void passtime_report(FILE* f)
 namespace ppfx {
 void ao_report(FILE* f)
 {
-    if (!ao_on()) return;
-    fprintf(f, "native ao %.0f%% (%s resolution): runs %llu, failed %llu\n", ao_cfg().strength * 100.0f,
-            ao_cfg().half ? "half" : "full", (unsigned long long)s_ao.runs, (unsigned long long)s_ao.no_scene);
+    if (!ao_on() && !s_ao.runs && !s_ao_switches) return;
+    fprintf(f, "native ao %d%% (%s resolution): runs %llu, failed %llu; switches %llu, images released %llu, live now %d\n",
+            ao_strength_now(), ao_cfg().half ? "half" : "full", (unsigned long long)s_ao.runs,
+            (unsigned long long)s_ao.no_scene, (unsigned long long)s_ao_switches.load(), (unsigned long long)s_ao.released,
+            (s_ao.a ? 1 : 0) + (s_ao.b ? 1 : 0));
 }
 
 void shadow_report(FILE* f)
 {
     std::lock_guard<std::mutex> g(s_shadow_lock);
     if (s_shadow_sizes.empty()) return;
-    fprintf(f, "native shadow_maps x%g:", shadow_factor());
+    fprintf(f, "native shadow_maps x%g (switches %llu): made", shadow_factor(), (unsigned long long)s_shadow_switches.load());
     for (const auto& z : s_shadow_sizes) fprintf(f, " %s;", z.c_str());
+    fprintf(f, " live now:");
+    for (const auto& kv : s_depths)
+        if (kv.second && kv.second->depth_only) fprintf(f, " %ux%u;", kv.second->w, kv.second->h);
     fprintf(f, "\n");
 }
 
@@ -8009,6 +8042,20 @@ extern "C" void dotheroes_set_dof_strength(int pct)
 extern "C" void dotheroes_set_texture_filtering(int ratio)
 {
     ppfx::s_texfilt.store(ratio >= 16 ? 16 : ratio >= 8 ? 8 : ratio >= 4 ? 4 : ratio >= 2 ? 2 : 1, std::memory_order_relaxed);
+}
+
+// beta.7 G6: Shadow detail (0 standard, 1 high) and Ambient occlusion (0 off, 1 on), live (the in-game menu)
+extern "C" void dotheroes_set_shadow_detail(int high)
+{
+    const int v = high ? 1 : 0;
+    ppfx::shadow_factor();   // the start's value read first
+    if (ppfx::s_shadow_detail.exchange(v, std::memory_order_relaxed) != v) ppfx::s_shadow_switches++;
+}
+extern "C" void dotheroes_set_ambient_occlusion(int on)
+{
+    const int v = on ? ppfx::kAoOn : 0;
+    ppfx::ao_strength_now();
+    if (ppfx::s_ao_strength.exchange(v, std::memory_order_relaxed) != v) ppfx::s_ao_switches++;
 }
 
 // beta.7 G3: the scaling below the output's size, live (the in-game menu): 0 smooth, 1 sharp

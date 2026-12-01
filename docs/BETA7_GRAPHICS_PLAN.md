@@ -665,9 +665,9 @@ presented frames against a 4K reference area-reduced to the output; mean error i
     background's: the water behind the trees -7.2% and the blurred stairs -3.2% (the stripes #19 removed), the trees'
     interiors -1.6%. The test is unchanged pending the owner's decision.
 
-## 19. G6a results: the shadow maps' detail (2026-11-30, experimental)
+## 19. G6a results: the shadow maps' detail (2026-11-30; kept as Standard/High, section 23)
 
-**What was built** (experimental: `DOTHEROES_SHADOW_SCALE=1|2|4`, read at start; 1, the default, changes nothing):
+**What was built** (first as the experimental `DOTHEROES_SHADOW_SCALE=1|2|4`; x4 left out by the owner, section 23):
 - The game draws its shadow map into a 1024x1024 depth target with no colour (a depth-only pass). Today it follows the
   rendering resolution like every full-size target: 1024 at 720p, 1536 at 1080p, 2048 at 1440p, 3072 at 4K.
 - The switch draws the depth-only square targets at max(the rendering resolution's scale, the factor) of the game's
@@ -755,7 +755,7 @@ Two runs of the reworked check on b46d65e [M]: 43 PASS, 0 FAIL each, the ground'
 | its four bands, with the copy (without) | 1.15 (1.56), 0.65 (1.36), 0.62 (1.44), 0.45 (0.84) | 1.41 (1.70), 0.71 (1.40), 0.59 (1.20), 0.51 (0.79) | 1.61 (2.42), 1.17 (1.58), 0.98 (1.97), 1.06 (1.53) |
 | the stripes along it (at most 0.90) | 0.20 / 0.39 | 0.25 / 0.35 | 0.24 / 0.59 |
 
-## 22. G6b results: ambient occlusion, a prototype (2026-11-30, experimental; the owner reviews before anything ships)
+## 22. G6b results: ambient occlusion, a prototype (2026-11-30; kept as an Off/On setting, section 23)
 
 **What was built** (`DOTHEROES_AO=<strength %>`, read at start; 0, the default, makes, tracks and draws nothing; no
 launcher setting):
@@ -830,3 +830,75 @@ hall; the same frame before and after the occlusion, the scene before the post-e
   texture filtering and G1's reworked check (43/43) PASS.
 - Images (game-derived, kept privately outside the repository): g6/look/ao-<scene>-sheet-aoh (off, 50%, 150%, the
   occlusion alone), ao-crop-pillars, ao-crop-castle, ao-crop-hall, aotune-*-grid, aocal-darkening.
+
+## 23. G6: Shadow detail and Ambient occlusion as settings (2026-12-01; the owner's decision)
+
+**The owner's decision** (2026-12-01, after sections 19 and 22): both in beta.7, optional, the originals the defaults.
+Shadow detail Standard / High (x2; x4 left out: the small further gain doesn't justify its cost); ambient occlusion
+Off / On at half resolution, its strength confirmed by a 100% comparison; no strength choices exposed.
+
+**The settings** (Settings > Graphics in the launcher, and the in-game menu's Display & Graphics, both live; saved in
+the installation's settings; reachable by controller):
+
+| Setting (key) | Choices | Default | What it does |
+|---|---|---|---|
+| Shadow detail (`DOTHEROES_SHADOW_DETAIL`) | Standard, High | Standard: as the original | High: the shadow maps at max(the rendering resolution's scale, 2) of the game's size (2048 at 720p and 1080p) |
+| Ambient occlusion (`DOTHEROES_SHADOW_OCCLUSION`) | Off, On | Off: as the original | On: section 22's occlusion at half resolution, 100% |
+
+- The ambient occlusion's key sorts after Shadow detail's on purpose: the launcher lists a tab's settings in their
+  keys' order (its JSON objects are maps), and `DOTHEROES_AO` came first on the Graphics tab, above Display mode. A
+  percentage in the key (development) still sets the strength; `DOTHEROES_AO_HALF`, `_RADIUS`, `_FOV`, `_BIAS`,
+  `_SAMPLES`, `_VIEW` and `_PAIRS` stay development switches. The development `DOTHEROES_SHADOW_SCALE` is gone.
+- **Live switching:** the in-game menu calls the renderer (dotheroes_set_shadow_detail, dotheroes_set_ambient_occlusion).
+  A shadow map of the other scale is retired at its next use (destroyed once no batch in flight uses it) and made
+  again, its clear included. The occlusion's two images are made at its first use and retired at the first
+  post-effects draw after it is turned off; its pipelines are made once, at the first use (none when it is never on).
+- **The help text states the cost**, from the Vega 8: High shadows about 0.5 ms a frame on integrated graphics
+  (Steam Deck class), nothing measurable on a desktop card; ambient occlusion about 1.5 ms at 1280 x 720 and 3 ms at
+  1920 x 1080 there, about 0.2 ms on a desktop card.
+
+**The 100% comparison** [M] (the eight scenes of section 22 at 720p, half resolution; the same frame before and after,
+the scene before the post-effects):
+
+| | 50% | **100% (On)** | 150% |
+|---|---|---|---|
+| the darkest 1% of pixels (after/before) | 0.87-0.91 | **0.74-0.82** | 0.62-0.74 |
+| pixels darkened over 10% | 0.5-6.8% | **6.7-27.9%** | 12.5-37.3% |
+| pixels darkened over 25% | none | **0-1.1%** | 1.3-10.5% |
+| the textures' detail beyond the darkening | x0.993-1.006 | **x0.985-1.011** | x0.977-1.017 |
+
+At 100% the contact shading reaches nearly as much of the picture as at 150% but almost never darkens heavily: the
+middle ground. Images (game-derived, kept privately): g6/look/ao100-<scene>-sheet (off / 50% / 100% / 150%),
+ao100-crop-house, -temple, -pillars, -field5.
+
+**The cost** [M] (gameplay; the frame's GPU time unless stated):
+
+| | RTX 3070, 720p / 1080p / 1440p / 4K | Vega 8 (the Linux instance), 720p / 1080p / 1440p |
+|---|---|---|
+| defaults (Standard, Off) | 1.18 / 1.22 / 1.40 / 2.49 ms (the baseline; no ao section) | 8.82 / 12.88 / 18.19 ms |
+| Shadow detail High | +0 / +0 / +0 / +0.1 ms (section 19) | +0.36 / +0.50 / -0.06 ms (1440p is 2048 already) |
+| Ambient occlusion On (its own time) | 0.15 / 0.22 / 0.35 / 0.80 ms | 1.54 / 2.88 / 5.06 ms |
+
+- On the Vega 8 at 60 fps (16.7 ms): 720p takes both (8.82 + 0.36 + 1.54 = 10.7 ms); at 1080p ambient occlusion is
+  close to the limit (15.6 ms with it, about 16.3 ms with both); 1440p is over the budget on that GPU whatever the settings.
+
+**Verified** [M] (RTX 3070, the test installation, offscreen):
+- **The launcher by controller** (tests/launcher_dof_setting.py, at 1280x800 and 1280x720): Shadow detail Standard ->
+  High -> Standard and Ambient occlusion Off -> On -> Off (tests/scripts/shadow_high, shadow_standard, ao_on, ao_off
+  .nav; the Ambient occlusion row found from Shadow detail's, as VSync's "On" comes first), each saved; the depth of
+  field, scaling and texture filtering rows as before; the settings tabs test: PASS.
+- **Live, persistent, released, with the Vulkan validation layer** (tests/shadow_ao_check.py, new; PS3RECOMP_VK_VALIDATION=1),
+  on v1.01 and on v1.00 [M]: PASS on both --
+  - run A from the defaults, the menu to High and On: both saved; the shadow maps made at 1024 and 2048, the 2048
+    alive at the end; the occlusion drawn (145-148 frames, none failed), its two images alive; the static ground
+    changed by 0.90-0.95 levels; the HUD's text identical;
+  - run B from the saved High and On (the game's log shows both at its start): the menu to Standard and Off, both
+    saved; the 2048 shadow map released, the 1024 alone alive; the occlusion drawn before the switch (267-269 frames),
+    its two images released, none alive; the static ground back to run A's start within 0.06-0.10 levels; the HUD's
+    text identical;
+  - both runs: no validation error (the layer active: its known warning for the depth-only shadow pass).
+- **The earlier stages** (v1.01, and v1.00 for the first two): the depth of field's strength, texture filtering, and
+  G1's reworked check (43/43): PASS. The settings unit tests (25, 1 skipped): PASS.
+- **The defaults cost nothing:** the gameplay totals above at the baseline, the shadow maps as before (1024, 1536,
+  2048, 3072), no ao section.
+- The RPCS3 reference scenes and the map sweep at the defaults: below.

@@ -63,6 +63,8 @@ int dotheroes_set_render_resolution(const char* value, const char* custom);   /*
 void dotheroes_set_dof_strength(int pct) __attribute__((weak));   /* ppfx_render.cpp (beta.7 #18): live */
 void dotheroes_set_scaling(int sharp) __attribute__((weak));   /* ppfx_render.cpp (beta.7 G3): live */
 void dotheroes_set_texture_filtering(int ratio) __attribute__((weak));   /* ppfx_render.cpp (beta.7 G5): live */
+void dotheroes_set_shadow_detail(int high) __attribute__((weak));       /* ppfx_render.cpp (beta.7 G6a): live */
+void dotheroes_set_ambient_occlusion(int on) __attribute__((weak));     /* ppfx_render.cpp (beta.7 G6b): live */
 void prompts_set_choice(const char* v);   /* prompts.cpp (M11.2g) */
 void cellPad_set_pad_binding(int game_bit, uint32_t pad_bits) __attribute__((weak));
 int cellPad_set_key_binding(int game_bit, const char* key_name) __attribute__((weak));
@@ -172,7 +174,11 @@ std::vector<Item> page_items(int p)
                  /* beta.7 G5: anisotropic filtering of the 3D scene's textures; live */
                  { "DOTHEROES_TEXTURE_FILTERING", "Texture filtering",
                    { { "game", "Game default" }, { "2", "2x anisotropic" }, { "4", "4x anisotropic" },
-                     { "8", "8x anisotropic" }, { "16", "16x anisotropic" } }, 1, "game" } };
+                     { "8", "8x anisotropic" }, { "16", "16x anisotropic" } }, 1, "game" },
+                 /* beta.7 G6: the shadow maps at twice the game's size; contact shading at half resolution; live */
+                 { "DOTHEROES_SHADOW_DETAIL", "Shadow detail", { { "standard", "Standard" }, { "high", "High" } }, 1,
+                   "standard" },
+                 { "DOTHEROES_SHADOW_OCCLUSION", "Ambient occlusion", { { "off", "Off" }, { "on", "On" } }, 1, "off" } };
     case P_AUDIO:
         return { { "DOTHEROES_VOLUME_MASTER", "Master volume", percent(), 1, "100" },
                  { "DOTHEROES_VOLUME_MUSIC", "Music volume", percent(), 1, "100" },
@@ -358,6 +364,16 @@ int apply(const Item& it, const std::string& v)
     if (k == "DOTHEROES_SCALING") {   /* beta.7 G3 */
         if (!dotheroes_set_scaling) return 0;
         dotheroes_set_scaling(v == "sharp");
+        return 1;
+    }
+    if (k == "DOTHEROES_SHADOW_DETAIL") {   /* beta.7 G6a */
+        if (!dotheroes_set_shadow_detail) return 0;
+        dotheroes_set_shadow_detail(v == "high");
+        return 1;
+    }
+    if (k == "DOTHEROES_SHADOW_OCCLUSION") {   /* beta.7 G6b */
+        if (!dotheroes_set_ambient_occlusion) return 0;
+        dotheroes_set_ambient_occlusion(v == "on");
         return 1;
     }
     if (k == "DOTHEROES_TEXTURE_FILTERING") {   /* beta.7 G5 */
