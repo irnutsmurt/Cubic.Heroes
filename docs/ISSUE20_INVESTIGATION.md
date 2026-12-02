@@ -126,9 +126,9 @@ outside the fire gives identical output).
   the same census counts them.
 - **Both versions, every GPU, every rendering resolution** (the layout and the constant do not depend on any of them).
 
-## 7. beta7-graphics (8c8c1e6)
+## 7. beta7-graphics (84efd60)
 
-[M] The branch's test installation (8c8c1e6, v1.01), the same two entrances: **both defects unchanged** at the
+[M] The branch's test installation (84efd60, v1.01), the same two entrances: **both defects unchanged** at the
 defaults and with every enhancement on (texture filtering 16x, shadow detail High, ambient occlusion On). Neither
 touches the blend constants or the runtime's texture layout, and none hides either defect: the corrections belong in
 beta.7 on their own, beside the enhancements.

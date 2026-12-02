@@ -5,7 +5,7 @@ docs/BETA7_GRAPHICS_PLAN.md (sections 13-24); this is the summary the owner aske
 Windows PC (RTX 3070) unless said, and on the Linux laptop (Vega 8, the Steam Deck class's stand-in) by the Linux
 instance. Nothing is merged or published.
 
-**The branch:** beta7-graphics at 8c8c1e6 (the code reviewed; this document is added on top), on main 9583c13 (beta.6 + docs). It combines without conflict with the
+**The branch:** beta7-graphics at 84efd60 (the code reviewed; this document is added on top), on main 9583c13 (beta.6 + docs). It combines without conflict with the
 newer main (19d116c, a README edit) and with beta7-timing (aec7c68): no file in common (a `git merge-tree` dry run;
 nothing merged). beta.6 is untouched.
 
@@ -40,7 +40,7 @@ supersampling is reached.
 | G6b On (its own time) | 0.15 | 0.22 | 0.35 | 0.80 |
 | **all three on (16x, High, On)** | **1.23 (+0.07)** | **1.35 (+0.13)** | **1.87 (+0.47)** | **3.53 (+1.04)** |
 
-- The defaults and "all three on" rows are one batch (the review's, 8c8c1e6, v1.01, ~7,000 frames each); the stages'
+- The defaults and "all three on" rows are one batch (the review's, 84efd60, v1.01, ~7,000 frames each); the stages'
   own rows are from their sections in the plan (the same method, earlier commits).
 - **G3** (the present stage): the area filter, 4K into a 1080p window, +0.05 ms over the old bilinear blit; Sharp,
   720p up to 1440p, +0.02 ms over Smooth. The 1:1 copy at the window's own size costs what the old blit did.
@@ -52,7 +52,7 @@ supersampling is reached.
 
 | | 720p | 1080p | 1440p |
 |---|---|---|---|
-| defaults (58da4f6, v1.00) | 8.82 ms | 12.88 ms | 18.19 ms (over the budget whatever the settings) |
+| defaults (8dfd564, v1.00) | 8.82 ms | 12.88 ms | 18.19 ms (over the budget whatever the settings) |
 | G1's copy | none | +0.96 | +1.17 |
 | G5 at 4x / 16x | within variation | +0.27 / +0.58 | +0.72 / +1.08 |
 | G6a High | +0.36 | +0.50 | -0.06 (2048 already) |
@@ -61,7 +61,7 @@ supersampling is reached.
 - With G6a and G6b together (sum of the parts above): 720p about 10.7 ms; 1080p about 16.3 ms, at the edge of the
   budget; 1440p over it.
 - **Pending from the Linux instance** (requested 2026-12-01 10:06Z, W-REQ-46): the Vega 8 run of all three on together
-  on 8c8c1e6 (the measured cumulative cost), G2 at 50% and 0%, G3 (the area filter and Sharp/Smooth), and the
+  on 84efd60 (the measured cumulative cost), G2 at 50% and 0%, G3 (the area filter and Sharp/Smooth), and the
   graphics tests on a Linux package of both versions.
 
 ## 3. Visual comparisons and regression tests, v1.00 and v1.01
@@ -79,7 +79,7 @@ two frames of one run a second apart, since the game animates its water, foam an
 - all three on, outdoors (Field_1, Field_5, Field_2): 0.45-2.4 levels, within the same scenes' variation.
 The enhancements render alike on both versions.
 
-**Regression tests** [M] (the test installation built from 8c8c1e6, 2026-12-01; offscreen):
+**Regression tests** [M] (the test installation built from 84efd60, 2026-12-01; offscreen):
 
 | Test | v1.01 | v1.00 |
 |---|---|---|
@@ -90,10 +90,10 @@ The enhancements render alike on both versions.
 
 - The launcher by controller, the five Graphics rows (choices shown and saved): 41/41 PASS; the settings tabs: PASS.
 - The settings unit tests: PASS (1 skipped, as before).
-- **The map sweep** (v1.00, the test installation's build of 8c8c1e6, the defaults): 166 of 166 maps arrived; no
+- **The map sweep** (v1.00, the test installation's build of 84efd60, the defaults): 166 of 166 maps arrived; no
   pipeline met unprepared; no translation compiled in play; music on every map; B-007's known draw only -- as at
-  649b72c and d5078cf.
-- **The five RPCS3 reference scenes** (a development build of 8c8c1e6 with the branch's runtime, over the v1.00 lift,
+  9facbfd and 6c5e003.
+- **The five RPCS3 reference scenes** (a development build of 84efd60 with the branch's runtime, over the v1.00 lift,
   the defaults): the dungeon door, the entry hall, the corridor, the king and the editor all within the accepted
   figures; each on its reference's camera exactly (the entry hall at 14.40, -47.20); 0 Vulkan validation errors.
 

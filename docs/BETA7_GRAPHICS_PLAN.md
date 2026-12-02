@@ -562,8 +562,8 @@ Vega 8, RADV RENOIR, Mesa 26.2.7, offscreen, uncapped, one 75 s run each; RADV a
 **Decision** (the owner, 2026-11-30): neither SMAA nor CMAA2 goes into beta.7. The visible improvement is too small to
 justify either, and the game's voxel-art detail is not to be compromised for it. **Supersampling** (the rendering
 resolution above the window, reduced by G3's area filter) is the image-quality improvement instead of post-process
-anti-aliasing. The experiment (8d6f0b9) was reverted in the next commit; this section keeps its measurements and
-findings, and its code stays in the branch's history for reference.
+anti-aliasing. The experiment's code was not kept and is not in the published history (nor are the SMAA and CMAA2
+sources it vendored); this section keeps its measurements and findings (243273f).
 
 **What was built** (experimental: `DOTHEROES_AA=off|smaa|smaa-depth|cmaa2`, read at start; off by default, nothing
 made or recorded then):
@@ -651,7 +651,8 @@ presented frames against a 4K reference area-reduced to the output; mean error i
 - Images (game-derived, kept privately outside the repository): g4/look/cmp-field-hero, cmp-field-tree,
   cmp-temple-left, cmp-temple-character, cmp-temple-door, temple-densest-720, temple-diagonal-6x, diffmap-720-*.
 
-**The removal, verified** [M] (f5790a5, 2026-11-30; RTX 3070, offscreen, the test installation rebuilt from it):
+**The removal, verified** [M] (the source after the experiment, 2026-11-30 -- 243273f's tree; RTX 3070, offscreen, the test
+installation rebuilt from it):
 - The source is identical to 16365d7's outside docs/. The native library holds no SMAA or CMAA2 code or text, and the
   download no SMAA or CMAA2 licence; the licence audit regenerates unchanged.
 - Gameplay GPU totals, uncapped: 1.16 / 1.21 / 1.40 / 2.46 ms at 720p / 1080p / 1440p / 4K, against 1.17 / 1.21 / 1.40
@@ -701,7 +702,7 @@ reference):
 | 2560x1440 | 1.41 ms (2048) | 1.40 ms (2048) | 1.52 ms (4096) |
 
 - x4's cost is in the scene's draws (the depth-only pass at 16 times the pixels).
-- **Vega 8** [M] (the Linux instance, 58da4f6, v1.00 release configuration, RADV; the frame's GPU time against x1):
+- **Vega 8** [M] (the Linux instance, 8dfd564, v1.00 release configuration, RADV; the frame's GPU time against x1):
 
   | | x1 | x2 | x4 |
   |---|---|---|---|
@@ -715,13 +716,13 @@ reference):
 - Images (game-derived, kept privately outside the repository): g6/look/cmp-field-hero-720, cmp-field-trees-720,
   f720-diff-s1-s4-x8.
 
-## 20. The branch's acceptance with every new option at its default (2026-11-30, b46d65e)
+## 20. The branch's acceptance with every new option at its default (2026-11-30, 634cee2)
 
 Run offscreen on this PC (RTX 3070), as the release qualification runs them:
 - **The map sweep** (tests/map_sweep.py; the test installation's v1.00 build and its shader preparation, against the
   accepted baseline): 166 of 166 maps arrived; no pipeline met unprepared; no translation compiled in play; music on
   every map. The one draw not rendered is the known B-007 (D_8_2's arrival), as before.
-- **The RPCS3 reference scenes** (tests/rpcs3_reference.py; a development build of b46d65e over the v1.00 lift, D24):
+- **The RPCS3 reference scenes** (tests/rpcs3_reference.py; a development build of 634cee2 over the v1.00 lift, D24):
   the dungeon door, the entry hall, the corridor, the king's close-up and the editor -- all five within the accepted
   figures.
 - So the branch's defaults (G1's area copy above scale 1, the depth of field at 100%, G3's present stage, the game's
@@ -750,7 +751,7 @@ rendering unchanged; at each size (1080p, 1440p and 4K by default):
   back (the frames without the copy: by the transition and the stripes).
 - The in-focus detail (the hero and the ground around) and the foreground's stripes are unchanged.
 
-Two runs of the reworked check on b46d65e [M]: 43 PASS, 0 FAIL each, the ground's figures identical between them:
+Two runs of the reworked check on 634cee2 [M]: 43 PASS, 0 FAIL each, the ground's figures identical between them:
 
 | with / without the copy | 1080p | 1440p | 4K |
 |---|---|---|---|
@@ -821,7 +822,7 @@ hall; the same frame before and after the occlusion, the scene before the post-e
 | full resolution | 0.31 ms | 0.50 ms | 0.95 ms | 2.33 ms |
 
 - With it off, the totals are the baseline (1.17 / 1.22 / 1.41 / 2.47 ms) and no section is recorded.
-- **Vega 8** [M] (the Linux instance, 58da4f6, RADV; AO's own time, and the frame's total with it; off: 8.82 / 12.88 /
+- **Vega 8** [M] (the Linux instance, 8dfd564, RADV; AO's own time, and the frame's total with it; off: 8.82 / 12.88 /
   18.19 ms):
 
   | | 720p | 1080p | 1440p |
@@ -906,13 +907,13 @@ ao100-crop-house, -temple, -pillars, -field5.
   G1's reworked check (43/43): PASS. The settings unit tests (25, 1 skipped): PASS.
 - **The defaults cost nothing:** the gameplay totals above at the baseline, the shadow maps as before (1024, 1536,
   2048, 3072), no ao section.
-- **The map sweep at the defaults** (d5078cf, the installation's v1.00 build): 166 of 166 maps arrived; no pipeline
-  met unprepared; no translation compiled in play; music on every map; B-007's known draw only -- as at 649b72c.
-- **The RPCS3 reference scenes at the defaults** (a development build of d5078cf over the v1.00 lift, D24): the
+- **The map sweep at the defaults** (6c5e003, the installation's v1.00 build): 166 of 166 maps arrived; no pipeline
+  met unprepared; no translation compiled in play; music on every map; B-007's known draw only -- as at 9facbfd.
+- **The RPCS3 reference scenes at the defaults** (a development build of 6c5e003 over the v1.00 lift, D24): the
   dungeon door, the corridor, the king's close-up and the editor within the accepted figures at the first run. The
   entry hall was within them on its third: its first two stopped the hero 0.22 and 0.33 units short of the reference's
   camera (-47.42 and -47.53 against -47.2; the drive's walk has a 0.25-unit tolerance), and the floor's reflection
-  and the frame then differ wholesale (74% of the combined buffer). At the reference's camera (-47.20, as at 649b72c)
+  and the frame then differ wholesale (74% of the combined buffer). At the reference's camera (-47.20, as at 9facbfd)
   it is within. The scene's drive, not the rendering.
 - **The entry hall's placement made exact** (the owner, 2026-12-01; tests only, no gameplay or rendering change):
   - tests/scenarios/rpcs3ref_entry_hall.drive keeps its walk (it sets the hero's facing: up and to the right, as in
@@ -921,7 +922,7 @@ ao100-crop-house, -temple, -pillars, -field5.
   - tests/rpcs3_reference.py compares no scene whose camera is more than 0.02 off its reference's: it reports "camera
     off the reference by (dx, dz): the scene's placement, not the rendering -- not compared" instead of an image
     difference (checked with a run faked 0.30 short);
-  - a development build of ffc1e9e: the entry hall 5 of 5 at the reference's camera (14.40, -47.20) and within the
+  - a development build of 2690fae: the entry hall 5 of 5 at the reference's camera (14.40, -47.20) and within the
     accepted figures; the dungeon door, the corridor, the king's close-up and the editor at their cameras exactly and
     within.
 
