@@ -108,8 +108,9 @@ drive put two dragons 6 units from a vulnerable hero at the castle front. He sto
   at 144 fps:
   - only the knight's body moves more per frame than per second;
   - the second temple's guardian, the priest, and the last enemy's body and its falling pieces keep their speeds;
-  - gated, those four are drawn in 30 Hz steps, and the last enemy makes about four times the original's count of
-    one effect object (its damage is unchanged) [M].
+  - gated, those four are drawn in 30 Hz steps [M]. (An earlier "about four times the original's count of one
+    effect object" for the gated last enemy was a logging artifact, corrected in section 9: gated, the last enemy
+    attacks as often as the original.)
   - **Beta.6's gating stays until a removal is shown safe.** Sampled speeds don't decide it: for the second
     temple's bees, two ways of measuring the same runs disagreed (a window's speed x1.18 at 144 without the gate,
     each record's speed 10.0 against 12.0 u/s). The decision rests on combat outcomes instead (section 7).
@@ -195,7 +196,7 @@ Run with tests/boot_smoke.py at the rates to compare, the first run the referenc
   judged by the fight's length and swings.
 - **Not run:** 120 fps on v1.01 (v1.00 covers it).
 
-**What the fights show:** in 111 fights, running the bees' and the last enemy's classes every frame changed no
+**What the fights show** (see also section 9, which these measures didn't cover): in 111 fights, running the bees' and the last enemy's classes every frame changed no
 combat outcome measured. Only the last enemy's classes run every frame in beta.7 (section 8).
 
 ## 8. The visual check [M]
@@ -233,9 +234,43 @@ the frames' own variation.)
   gating, the game's own 30 fps updates) they turn back in 0.2 %. That is the jitter the check was for, so the bees
   stay gated.
 
-**The change kept** (beta7-timing): the knight's gate frees only the last enemy's body and falling pieces.
+**The change kept** (beta7-timing): the knight's gate frees only the last enemy's body and falling pieces. Its
+effect on the last enemy's attacks is in section 9.
 
 **Checked in the change's build** (v1.00 and v1.01 at 144, both drives, the 8 ms log):
 - the bees move on 11-13 % of frames (30 Hz steps, as with beta.6's gating);
 - the last enemy's body moves on 47-48 %, as when it ran every frame above. The log can't resolve frames shorter
   than its 8 ms.
+
+## 9. The last enemy's falling pieces: how often it attacks [M]
+
+**The measurement:** the last enemy alone, fought 91 s with the hero invulnerable, v1.00, on a development build of
+beta7-timing (the candidate's gate). A temporary change to the actor log, not committed, wrote a record whenever an
+object first entered the list of characters near the hero (rescanned every 8 ms). Every object created was counted
+this way.
+
+**Why the earlier counts were wrong:** the actor log writes a record only when a position changes, and the list stores
+each object's position when it finds it. The falling pieces' companions (0x00FE5A10) sit at the world's origin and
+never move, so the log almost never recorded them: one record in a whole 90 s fight. Section 5's earlier "about four
+times the original's count" and fps_actors' rates for that class counted chance sightings, which follow frame timing.
+They did not count objects.
+
+**What the counts show:**
+- **The companions:** one per falling piece (0x00FE5940) in every mode; 1.00-1.01 a piece.
+- **A wave:** always 28-30 pieces.
+- **The modes:**
+
+  | 91 s fights | Fights | Pieces a minute (mean / median) | Waves a fight | Longest stretch without a wave (median / max) |
+  |---|---|---|---|---|
+  | 30 fps (the original's pace) | 10 | 103.2 / 106.0 | 5.4 (4-6) | 26 s / 34 s |
+  | 144 fps, beta.6's gating (DOTHEROES_TICK30_SHARED=1) | 8 | 94.8 / 99.8 | 5.0 (3-7) | 23 s / 36 s |
+  | 144 fps, the last enemy every frame (beta.7's candidate) | 10 | 65.9 / 76.1 | 3.5 (1-5) | 35 s / 71 s |
+
+- **Gated** (beta.6), the last enemy drops its pieces as often as the original.
+- **Every frame**, it drops them about a third less often. In 2 of 10 fights there was only one wave, after 51 s and
+  71 s without one.
+- **The 111 fights of section 7 measured hits on the hero and the fight's length, not this:** the hits on the hero
+  were the same (1.9 and 1.8 a minute).
+- **The decision is the owner's:** whether the last enemy's body and falling pieces go back under the gate for
+  beta.7.
+
