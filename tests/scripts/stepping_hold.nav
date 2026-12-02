@@ -22,6 +22,6 @@ expect 100%
 hold 600 kleft
 wait 2
 expect %
-wait 180
+settle 100000
 expect %
 quit

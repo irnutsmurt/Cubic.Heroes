@@ -19,6 +19,6 @@ expect Game default
 kright 3
 kleft 1
 expect 4x anisotropic
-wait 180
+settle 100000
 expect 4x anisotropic
 quit

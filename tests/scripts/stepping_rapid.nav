@@ -19,11 +19,11 @@ seek 8000 down 100%
 expect 100%
 left 5
 expect 50%
-wait 180
+settle 100000
 expect 50%
 right 3
 left 1
 expect 70%
-wait 180
+settle 100000
 expect 70%
 quit
