@@ -8,7 +8,11 @@
 #define func_0018B708 func_0018B710
 #define func_001E47C4 func_001E47CC
 #define func_001F2DC0 func_001F2DC8
+#define func_0020A5E8 func_0020A5F0
+#define func_00216404 func_0021640C
+#define func_0021BA04 func_0021BA0C
 #define func_002C8300 func_002C8308
+#define func_002D7594 func_002D759C
 #define func_00319AE0 func_00319AE8
 #define func_003A46E8 func_003A4980
 #define func_003A4740 func_003A49D8
