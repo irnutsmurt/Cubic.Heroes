@@ -39,6 +39,8 @@ def load_actors(d):
         data = f.read()
     for i in range(0, len(data) - REC.size + 1, REC.size):
         t, ea, vt, x, _y, z = REC.unpack_from(data, i)
+        if vt & 0x80000000:   # DOTHEROES_DEV_ACTOR_BIRTHS's first-sight records: not a position
+            continue
         out[ea].append((t / 1e9, vt, x, z))
     return out
 
