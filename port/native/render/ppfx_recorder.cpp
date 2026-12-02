@@ -992,7 +992,7 @@ bool no_state(uint32_t a)
 {
     switch (a) {
     case 0x0069F454: case 0x0069F814: case 0x0069FC2C: case 0x006A336C: case 0x006A97F8:
-    case 0x006A7BA4: case 0x006A1D1C: case 0x006A4564: case 0x006A5A40: case 0x006A5ADC:
+    case 0x006A7BA4: case 0x006A1D1C: case 0x006A4564: case 0x006A5A40:
     case 0x006A9ED8: case 0x0069E474:
         return true;
     default:
@@ -1199,6 +1199,7 @@ void asp_copy_group(int g, const State& from, State& to)
     case kGBlend:
         t.blend = f.blend; t.blend_sf_rgb = f.blend_sf_rgb; t.blend_df_rgb = f.blend_df_rgb; t.blend_sf_a = f.blend_sf_a;
         t.blend_df_a = f.blend_df_a; t.blend_eq_rgb = f.blend_eq_rgb; t.blend_eq_a = f.blend_eq_a;
+        t.blend_color = f.blend_color; t.blend_color2 = f.blend_color2;   // beta.7 (issue #20)
         break;
     case kGCmask: t.color_mask = f.color_mask; t.color_mask_by = kByAsp; break;
     case kGCull: t.cull = f.cull; t.cull_face = f.cull_face; t.front_face = f.front_face; break;
@@ -3621,6 +3622,37 @@ int asp_record_call(uint32_t addr, ppu_context* c)
     return asp_record_call_inner(addr, c);
 }
 
+// beta.7 (issue #20): a blend colour component as the RSX's blend colour words hold it -- a half float (an IEEE binary16,
+// the nearest, ties away from zero; beyond the largest finite, the largest), or a byte (the component times 255,
+// truncated toward zero, its low eight bits)
+uint16_t blend_half(float v)
+{
+    uint32_t x;
+    memcpy(&x, &v, 4);
+    const uint32_t sign = x >> 16 & 0x8000u, mag = x & 0x7FFFFFFFu;
+    if (mag > 0x7F800000u) return (uint16_t)(sign | 0x7E00u);   // NaN
+    const int32_t e = (int32_t)(mag >> 23) - 127 + 15;
+    uint32_t m = mag & 0x7FFFFFu;
+    if (e >= 31) return (uint16_t)(sign | 0x7BFFu);
+    if (e <= 0) {                                              // a subnormal half, or zero
+        if (e < -10) return (uint16_t)sign;
+        m |= 0x800000u;
+        const uint32_t sh = (uint32_t)(14 - e);
+        return (uint16_t)(sign | ((m >> sh) + (m >> (sh - 1) & 1u)));
+    }
+    uint32_t h = (uint32_t)e << 10 | m >> 13;
+    h += m >> 12 & 1u;                                         // a carry into the exponent is the right rounding
+    if (h > 0x7BFFu) h = 0x7BFFu;
+    return (uint16_t)(sign | h);
+}
+uint32_t blend_byte(float v)
+{
+    const float p = v * 255.0f;
+    if (p != p) return 0;
+    const int32_t i = p >= 2147483647.0f ? INT32_MAX : p <= -2147483648.0f ? INT32_MIN : (int32_t)p;
+    return (uint32_t)i & 0xFFu;
+}
+
 int asp_record_call_inner(uint32_t addr, ppu_context* c)
 {
     switch (addr) {
@@ -3720,6 +3752,22 @@ int asp_record_call_inner(uint32_t addr, ppu_context* c)
         r.blend_eq_rgb = op((uint32_t)c->gpr[6]);
         r.blend_sf_a = factor((uint32_t)c->gpr[7]); r.blend_df_a = factor((uint32_t)c->gpr[8]);
         r.blend_eq_a = op((uint32_t)c->gpr[9]);
+        // beta.7 (issue #20): and its colour (r10: four floats, red, green, blue, alpha; none, and the colour kept, when
+        // 0) in the words asp writes the RSX's blend colour with, for the device's current target format (its byte at
+        // 0x12C): two half floats a word on a 16-bit float target (0x0B), a byte a component (ARGB) otherwise. The
+        // temples' water and lava blend with it (their opacity); left at 0, they drew nothing (issue #20)
+        const uint32_t cp = (uint32_t)c->gpr[10], dev = (uint32_t)c->gpr[3];
+        if (cp && ea_ok(cp, 16) && ea_ok(dev + 0x12Cu, 1)) {
+            float f[4];
+            for (int k = 0; k < 4; k++) { const uint32_t w = g32(cp + 4u * k); memcpy(&f[k], &w, 4); }
+            if (vm_base[dev + 0x12Cu] == 0x0Bu) {
+                r.blend_color = (uint32_t)blend_half(f[0]) | (uint32_t)blend_half(f[1]) << 16;
+                r.blend_color2 = (uint32_t)blend_half(f[2]) | (uint32_t)blend_half(f[3]) << 16;
+            } else {
+                r.blend_color = r.blend_color2 = blend_byte(f[3]) << 24 | blend_byte(f[0]) << 16 | blend_byte(f[1]) << 8 |
+                                                 blend_byte(f[2]);
+            }
+        }
         return 1;
     }
     case 0x006C05AC:   // alpha test off (device)
@@ -4952,6 +5000,9 @@ extern "C" int ppfx_rec_observe(uint32_t addr, ppu_context* ctx)
         break;
     case 0x006A96E8:   // cellGcmSetPolygonOffset (ctx, factor, units)
         S.st.raster.poly_offset_factor = (float)ctx->fpr[1]; S.st.raster.poly_offset_units = (float)ctx->fpr[2];
+        break;
+    case 0x006A5ADC:    // cellGcmSetBlendColor (ctx, color, color2): beta.7 (issue #20), the words as the RSX takes them
+        S.st.raster.blend_color = (uint32_t)ctx->gpr[4]; S.st.raster.blend_color2 = (uint32_t)ctx->gpr[5];
         break;
     case 0x006A5C30: {  // cellGcmSetBlendFunc (ctx, sfcolor, dfcolor, sfalpha, dfalpha): R6 (Bink's blend)
         Raster& r = S.st.raster;

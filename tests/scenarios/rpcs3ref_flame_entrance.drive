@@ -1,0 +1,14 @@
+# RPCS3 reference scene flame_entrance (tests/rpcs3_reference.py): the Flame Temple's entrance (area 51), its fire pillar, about 15 s after CONTINUE, as RPCS3
+# was read (beta.7, issue #20, 2026-12-01)
+log TitleMovie 120
+sleep 5
+press START
+sleep 3
+press START
+sleep 5
+press CROSS                 # "Change characters?" NO
+state life>0,area==51 90
+sleep 13
+touch describe.trigger
+sleep 2
+shot fire

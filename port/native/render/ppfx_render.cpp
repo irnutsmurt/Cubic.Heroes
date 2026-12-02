@@ -1707,6 +1707,38 @@ VkBlendFactor gcm_blend_factor(uint32_t f)
     default: return VK_BLEND_FACTOR_ONE;
     }
 }
+// beta.7 (issue #20): a draw's blend constants, from the blend colour words its state holds (Raster::blend_color),
+// read as the RSX reads them for the draw's target: on a 16-bit float target (CELL_GCM_SURFACE_F_W16Z16Y16X16) two half
+// floats a word -- red, green from the first, blue, alpha from the second, each the word's low half first -- on any
+// other an ARGB8 word, each component a byte of 255. Before, every constant-colour blend drew with 0.
+float half_to_float(uint16_t h)
+{
+    const uint32_t s = (uint32_t)(h & 0x8000u) << 16, e = h >> 10 & 0x1Fu, m = h & 0x3FFu;
+    uint32_t x;
+    if (e == 0x1Fu) x = s | 0x7F800000u | m << 13;                  // infinity, NaN
+    else if (e) x = s | (e + 112u) << 23 | m << 13;
+    else if (!m) x = s;                                             // zero
+    else {                                                          // a subnormal: normalized
+        uint32_t ee = 113u, mm = m;
+        while (!(mm & 0x400u)) { mm <<= 1; ee--; }
+        x = s | ee << 23 | (mm & 0x3FFu) << 13;
+    }
+    float f;
+    memcpy(&f, &x, 4);
+    return f;
+}
+void blend_constants(const State& st, float out[4])
+{
+    const Raster& ra = st.raster;
+    if ((st.surface.color_format & 0x1Fu) == RSX_SURFACE_FMT_F_W16Z16Y16X16) {
+        out[0] = half_to_float((uint16_t)ra.blend_color); out[1] = half_to_float((uint16_t)(ra.blend_color >> 16));
+        out[2] = half_to_float((uint16_t)ra.blend_color2); out[3] = half_to_float((uint16_t)(ra.blend_color2 >> 16));
+    } else {
+        out[0] = (float)(ra.blend_color >> 16 & 0xFFu) / 255.0f; out[1] = (float)(ra.blend_color >> 8 & 0xFFu) / 255.0f;
+        out[2] = (float)(ra.blend_color & 0xFFu) / 255.0f; out[3] = (float)(ra.blend_color >> 24) / 255.0f;
+    }
+}
+
 VkBlendOp gcm_blend_op(uint32_t e)
 {
     switch (e) {
@@ -4666,7 +4698,8 @@ void draw(const Rec* r)
     F.vkCmdSetScissor(b.cb, 0, 1, &s);
     F.vkCmdSetStencilReference(b.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);   // stencil off (checked above)
     F.vkCmdSetDepthBias(b.cb, 0.0f, 0.0f, 0.0f);
-    const float bc[4] = { 0, 0, 0, 0 };   // blend is off (checked above): the constant is never read
+    float bc[4];   // blend is off (checked above): the constant is not read -- the record's, as at every draw (issue #20)
+    blend_constants(st, bc);
     F.vkCmdSetBlendConstants(b.cb, bc);
     F.vkCmdBindDescriptorSets(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pl, 0, 1, &set, 0, nullptr);
     F.vkCmdBindVertexBuffers(b.cb, 0, 1, &b.up.b, &o_v);
@@ -5114,7 +5147,7 @@ void asp_describe_line(const Rec* r)
     const State& st = r->st;
     const Raster& ra = st.raster;
     fprintf(f, "%llu%s prim %u n %u v %u | tgt %08X fmt %u dz %08X | vp %016llx | fp %016llx ctl %08X | blend %u %X/%X %X/%X eq %X/%X | alpha %u %X %u | "
-               "depth %u/%u %X | stencil %u %X ref %u mask %X/%X ops %X/%X/%X | cull %u %X | cmask %08X | zmm %X vz %g..%g x%g+%g | clears %u | tex",
+               "depth %u/%u %X | stencil %u %X ref %u mask %X/%X ops %X/%X/%X | cull %u %X | cmask %08X | bc %08X/%08X | zmm %X vz %g..%g x%g+%g | clears %u | tex",
             (unsigned long long)r->seq, r->kind == kAspDraw ? "" : " ppfx", r->prim, r->count, r->vcount,
             st.surface.color_offset[0], st.surface.color_format,
             st.surface.depth_offset, r->vp ? (unsigned long long)r->vp->hash : 0ull,
@@ -5122,7 +5155,7 @@ void asp_describe_line(const Rec* r)
             ra.blend_sf_a, ra.blend_df_a, ra.blend_eq_rgb, ra.blend_eq_a, ra.alpha_test, ra.alpha_func, ra.alpha_ref,
             ra.depth_test, ra.depth_write, ra.depth_func, ra.stencil_test, ra.stencil_func, ra.stencil_ref, ra.stencil_func_mask,
             ra.stencil_write_mask, ra.stencil_fail, ra.stencil_zfail, ra.stencil_zpass, ra.cull, ra.cull_face, ra.color_mask,
-            ra.zminmax, st.viewport.zmin, st.viewport.zmax, st.viewport.scale[2], st.viewport.offset[2], r->naclear);
+            ra.blend_color, ra.blend_color2, ra.zminmax, st.viewport.zmin, st.viewport.zmax, st.viewport.scale[2], st.viewport.offset[2], r->naclear);
     for (uint32_t u = 0; u < 16; u++)
         if (st.samp[u].enable) fprintf(f, " %u:%02X@%08X", u, st.tex[u].format, st.tex[u].offset);
     fprintf(f, "\n");
@@ -5555,9 +5588,46 @@ static bool skip_fp(uint64_t hash)
     return false;
 }
 
+// beta.7 (issue #20): the tests' census (the compile log only) of the two kinds of draw issue #20 found drawn wrongly
+// -- a blend with the constant colour, and a sampled compressed image with the linear-layout flag and mip levels (its
+// lower levels at the pitch register's row pitch) -- each logged when first met and again when met after a second
+// unseen, so a map change (its load is longer) logs every map that draws one: tests/map_sweep.py check, per map
+void census(const Rec* r)
+{
+    if (!compile_log() || !r->fp) return;
+    static std::unordered_map<uint64_t, double> last;
+    const double now = compile_clock();
+    auto due = [&](uint64_t k) { auto it = last.find(k); const bool d = it == last.end() || now - it->second > 1.0; last[k] = now; return d; };
+    const State& st = r->st;
+    const Raster& ra = st.raster;
+    auto cc = [](uint32_t f) { return f >= 0x8001u && f <= 0x8004u; };
+    if (ra.blend && (cc(ra.blend_sf_rgb) || cc(ra.blend_df_rgb) || cc(ra.blend_sf_a) || cc(ra.blend_df_a))) {
+        const uint64_t k = r->fp->hash ^ (uint64_t)ra.blend_sf_rgb << 48 ^ (uint64_t)ra.blend_df_rgb << 32 ^
+                           (uint64_t)(st.surface.color_format & 0x1Fu) << 24 ^ 0xC0105EB1E4Dull ^
+                           ((uint64_t)ra.blend_color << 32 | ra.blend_color2) * 0x9E3779B97F4A7C15ull;   // each colour
+        if (due(k))
+            fprintf(stderr, "[vk-census] t=%.3f constant-colour-blend factors %04X/%04X %04X/%04X target format %02X colour "
+                            "%08X/%08X fp %016llx\n", now, ra.blend_sf_rgb, ra.blend_df_rgb, ra.blend_sf_a, ra.blend_df_a,
+                    st.surface.color_format & 0x1Fu, ra.blend_color, ra.blend_color2, (unsigned long long)r->fp->hash);
+    }
+    const uint32_t sampled = rsx_fp_texture_units(r->fp->bytes.data(), (uint32_t)r->fp->bytes.size());
+    for (uint32_t u = 0; u < 16; u++) {
+        const Texture& tx = st.tex[u];
+        const uint32_t base = tx.format & 0x9Fu;
+        if (!(sampled >> u & 1) || !st.samp[u].enable || !(tx.format & 0x20u) || base < 0x86u || base > 0x88u ||
+            tx.mipmap < 2 || tx.cubemap || tx.dimension == 3)
+            continue;
+        const uint64_t k = (uint64_t)tx.location << 63 ^ (uint64_t)tx.offset << 16 ^ tx.format ^ 0x7E1D0C0Dull << 32;
+        if (due(k))
+            fprintf(stderr, "[vk-census] t=%.3f pitched-compressed-mipmapped %ux%u levels %u format %02X pitch %u at %u:%08X\n",
+                    now, tx.width, tx.height, tx.mipmap, tx.format, tx.pitch, tx.location, tx.offset);
+    }
+}
+
 void asp_draw(const Rec* r)
 {
     AspProf prof;
+    census(r);
     Batch& b = batch(r->frame);
     wait_for(b, r);
     if (!s_bfull_redo) {   // B-006: a draw recorded again -- its clears were in its first batch
@@ -5960,7 +6030,8 @@ void asp_draw(const Rec* r)
     // M11.2f: the slope factor times the scale -- the depth's slope per pixel is 1/sc of the guest's
     if (ra.poly_offset_fill) F.vkCmdSetDepthBias(b.cb, units, 0.0f, ra.poly_offset_factor * tsc);
     else F.vkCmdSetDepthBias(b.cb, 0.0f, 0.0f, 0.0f);
-    const float bc[4] = { 0, 0, 0, 0 };   // the blend colour: not described yet (asp's constant-colour blends)
+    float bc[4];   // beta.7 (issue #20): the blend colour the game set (before: always 0 -- the temples' water and lava)
+    blend_constants(st, bc);
     F.vkCmdSetBlendConstants(b.cb, bc);
     F.vkCmdBindDescriptorSets(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pl, 0, 1, &set, 0, nullptr);
     F.vkCmdBindVertexBuffers(b.cb, 0, 1, &vbuf, &o_v);

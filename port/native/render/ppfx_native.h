@@ -127,6 +127,11 @@ struct Raster {             // the render state, as the calls gave it
     uint8_t point_sprite;           // 0x1EE4/0x1EE8: cellGcmSetPointSpriteControl's enable
     uint32_t point_sprite_ctl;      // ... and its 0x1EE8 word
     uint16_t line_width;            // R7: cellGcmSetLineWidth (0x03B8, 6.3 fixed point; 8 = 1.0) -- the editor's grid
+    // beta.7 (issue #20): the blend colour, as the RSX receives it -- cellGcmSetBlendColor's two words (0x031C, 0x037C),
+    // or asp's blend setter's colour encoded as it encodes it. Read by the target's format at the draw (blend_constants):
+    // an 8-bit target takes the first word as ARGB8; a 16-bit float target takes two half floats from each word,
+    // red (low) and green (high), then blue (low) and alpha (high). The reset value is 0.
+    uint32_t blend_color, blend_color2;
 };
 struct VertexData {
     uint32_t base_offset, base_index;   // cellGcmSetVertexDataBase
