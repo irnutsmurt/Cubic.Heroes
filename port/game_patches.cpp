@@ -258,30 +258,11 @@ static int tick30_gate(ppu_context* ctx, void (*body)(ppu_context*))
 
 extern "C" int dotheroes_tick30_boss_segment(ppu_context* ctx) { return tick30_gate(ctx, func_001F2DC0); }
 extern "C" int dotheroes_tick30_boss_head(ppu_context* ctx) { return tick30_gate(ctx, func_001E47C4); }
-/* B-012's update, func_002C8300, is not the knight's alone: it is vtable slot 8 of nine classes. Measured with the
- * gates off at 144 fps against 30 (beta.7's timing audit, both programs), only the knight's body moves more per
- * frame than per second. The last enemy's body 0x00FE5AE0 and its falling pieces 0x00FE5940 follow time without the
- * gate; gated they are drawn in 30 Hz steps (and the last enemy makes about four times the original's count of one
- * effect object). Updated every frame they move a step each frame, evenly and without reversing, and their fight
- * fought to the defeat came out as with beta.6's gating (docs/BETA7_TIMING.md): they run every frame, as before
- * beta.6. The second temple's guardian 0x00FE4830 (its bees) also follows time, but updated every frame its bees
- * zigzag (a reversal in 5-7 % of their moves, none at 30 Hz): it stays gated, with the knight, the priest 0x00FE5530
- * (his fight not compared) and the classes no fight measured (0x00FE4F80, 0x00FE45C0, 0x00FE5600, 0x00FE5C80).
- * DOTHEROES_TICK30_SHARED=1 gates all nine (beta.6's behaviour). */
-static int g_tick30_shared = 0;
-
-static bool knight_gate_declines(uint32_t obj)
-{
-    if (g_tick30_shared) return false;
-    const uint32_t vt = guest_u32(obj);
-    return vt == PA(0x00FE5AE0u) || vt == PA(0x00FE5940u);
-}
-
-extern "C" int dotheroes_tick30_knight_body(ppu_context* ctx)   /* B-012 */
-{
-    if (knight_gate_declines((uint32_t)ctx->gpr[3])) return 0;
-    return tick30_gate(ctx, func_002C8300);
-}
+/* B-012's update, func_002C8300, is vtable slot 8 of nine classes: the dark knight's body, the second temple's guardian
+ * (its bees), the priest, the last enemy's body and its falling pieces, and four more. All nine stay gated: the
+ * bosses keep the original's 30 Hz gameplay updates. Freed in beta.7's timing audit, the last enemy dropped its
+ * falling pieces about a third less often and the bees zigzagged (docs/BETA7_TIMING.md sections 8-10). */
+extern "C" int dotheroes_tick30_knight_body(ppu_context* ctx) { return tick30_gate(ctx, func_002C8300); }   /* B-012 */
 
 /* Issue #15: see g_dotheroes_fallpoint30. func_00319AE0 (this, the FallPoint; r4, the object in contact). */
 extern "C" { int g_dotheroes_fallpoint30 = 1; }
@@ -377,11 +358,6 @@ extern "C" void dotheroes_configure_patches(void)
         g_dotheroes_tick30 = fps != 30 && !(t30 && *t30 == '0');
         const char* t30log = getenv("DOTHEROES_TICK30_LOG");
         g_tick30_log = t30log && *t30log == '1';
-        const char* t30s = getenv("DOTHEROES_TICK30_SHARED");
-        g_tick30_shared = t30s && *t30s == '1';
-        if (g_dotheroes_tick30)
-            fprintf(stderr, "[port] the knight's update gated for %s\n", g_tick30_shared
-                    ? "all nine classes that share it (DOTHEROES_TICK30_SHARED=1)" : "all but the last enemy's body and falling pieces");
         fprintf(stderr, "[port] frame-counted boss updates: %s\n", g_dotheroes_tick30 ? "gated to 30 Hz" : "every frame");
     }
     {   /* issue #15: the ledges' drop test with the hero's step at its 30 fps size */
