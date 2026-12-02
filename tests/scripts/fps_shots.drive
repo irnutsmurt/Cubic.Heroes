@@ -1,0 +1,64 @@
+# Frame-rate checks (beta.7; tests/fps_shots.py): the enemies' shots and the hero's reactions to hits at the frame rate
+# given (DOTHEROES_FPS, DIAG_VBLANK_MS/SCHEDULE). Field 14: two cloud-riders 4 units east and west of the hero, then
+# two blue dragons 3 units east and west; each 30 s with the hero invulnerable (the shots' paths), then 30 s with
+# him vulnerable, no death, healed every 5 s (the hits: his invincibility after each, his knockback). The characters
+# near the hero every 8 ms (DOTHEROES_DEV_ACTOR_LOG=8: =4 re-reads the list every tick and logs next to nothing), the
+# hero every 4 ms (DOTHEROES_DEV_PLAYER_LOG). The hero never moves: field 14's entry is at a screen's edge.
+#   DOTHEROES_FPS=144 DRIVE=tests/scripts/fps_shots.drive ... tests/boot_smoke.py
+#! saves build/checkpoints/castle-front
+#! env DOTHEROES_DEVELOPER_MODE=1 DOTHEROES_NATIVE_CD=1 DOTHEROES_NATIVE_SOLVER=1,2,4,5,6 GCM_WRAP_LAP=1
+#! env DOTHEROES_PRESENT_ONCE=1 DOTHEROES_DEV_STATE=1 DOTHEROES_DEV_KEYS=1 DOTHEROES_DEV_ACTOR_LOG=8 DOTHEROES_DEV_PLAYER_LOG=1
+#! env DIAG_FRAMES=frames.log PS3_VERBOSE=0 SHOT_EVERY=0 DUMP=0
+#! secs 600
+
+include ../scenarios/common.drive
+
+log TitleMovie 120
+sleep 5
+call continue
+state life>0,area==17 90
+sleep 3
+dev nodeath on
+dev invulnerable on
+dev warp Field_14 -gDebug @150
+sleep 3
+dev spawn Jyugemu 4 0
+dev spawn Jyugemu -4 0
+segment explore shots-Jyugemu
+sleep 30
+endseg
+dev respawn @150
+sleep 3
+dev heal
+dev invulnerable off
+dev spawn Jyugemu 4 0
+dev spawn Jyugemu -4 0
+segment explore hits-Jyugemu
+loop 6
+  sleep 5
+  dev heal
+end
+endseg
+dev invulnerable on
+dev respawn @150
+sleep 3
+dev spawn BlueDragon 3 0
+dev spawn BlueDragon -3 0
+segment explore shots-BlueDragon
+sleep 30
+endseg
+dev respawn @150
+sleep 3
+dev heal
+dev invulnerable off
+dev spawn BlueDragon 3 0
+dev spawn BlueDragon -3 0
+segment explore hits-BlueDragon
+loop 6
+  sleep 5
+  dev heal
+end
+endseg
+dev invulnerable on
+dev respawn @150
+sleep 3
