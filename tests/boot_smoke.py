@@ -76,6 +76,15 @@ Environment
                      driver.
   BIN=<exe>          the game (default build/port/dotheroes, or
                      build/port-win/dotheroes.exe on Windows).
+  TIMER_RES=1        (Windows) the game's 1 ms timer resolution honoured although
+                     the run shows no window: Windows 11 ignores a process's
+                     timeBeginPeriod while it is invisible and inaudible, so its
+                     short sleeps last the default ~15.6 ms -- the developer logs'
+                     "every 4 ms" (DOTHEROES_DEV_PLAYER_LOG, _ACTOR_LOG) then
+                     sample every 15.5 ms. A player's visible game is not
+                     affected. For the frame-rate drives (tests/fps_*.py); the
+                     harness sets it on the game's process (SetProcessInformation,
+                     ProcessPowerThrottling), the game itself is unchanged.
   WRAP=<json list>   launch the game through this command prefix, e.g. a
                      profiler (tests/nsys_capture.py); the wrapper ends the
                      run itself, so give a generous <seconds>.
@@ -264,6 +273,26 @@ def desktop_locked():
         return None
 
 
+def honour_timer_resolution(pid):
+    """TIMER_RES=1 (Windows): the process's timer-resolution requests honoured whatever its visibility
+    (PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION in the control mask, not in the state: never throttled)."""
+    import ctypes
+
+    class State(ctypes.Structure):
+        _fields_ = [("Version", ctypes.c_ulong), ("ControlMask", ctypes.c_ulong), ("StateMask", ctypes.c_ulong)]
+
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x0200, False, pid)   # PROCESS_SET_INFORMATION
+    ok = False
+    if h:
+        st = State(1, 0x4, 0)                 # PROCESS_POWER_THROTTLING_CURRENT_VERSION; IGNORE_TIMER_RESOLUTION
+        ok = bool(k32.SetProcessInformation(h, 4, ctypes.byref(st), ctypes.sizeof(st)))   # ProcessPowerThrottling
+        k32.CloseHandle(h)
+    print(f"[boot_smoke] TIMER_RES: the game's timer resolution {'honoured' if ok else 'NOT set (an error)'}",
+          flush=True)
+    return ok
+
+
 def installed_path(what):
     """an install's game as its shortcuts start it, and its settings file: game/ and config/ in an install with
     build slots (M9.1, tools/install_layout.py), beside the data in the setup app's"""
@@ -312,7 +341,7 @@ def build_identity(env):
             return None
     ps3 = os.environ.get("PS3RECOMP_DIR", os.path.join(ROOT, "build", "ref", "ps3recomp"))
     prefixes = ("DOTHEROES_", "PS3_", "PS3RECOMP_", "SPU_", "VK_", "RSX_", "SPURS_", "DIAG_", "GCM_")
-    harness = ("DUMP", "WINDOW", "AUDIO", "SHOT_EVERY", "SCENARIO", "FIGHTS", "ROUNDS")
+    harness = ("DUMP", "WINDOW", "AUDIO", "SHOT_EVERY", "SCENARIO", "FIGHTS", "ROUNDS", "TIMER_RES")
     sw = {k: v for k, v in env.items() if k.startswith(prefixes) or k in harness}
     for k in harness:   # the harness's own (not passed on to the game, which never sees them)
         if k in os.environ:
@@ -492,6 +521,8 @@ def main():
         wrap = json.loads(os.environ["WRAP"]) if os.environ.get("WRAP") else []
         args = [installed_path("exe")] if INSTALLED else [BIN, ELF]
         proc = subprocess.Popen(wrap + args, cwd=RUN, env=env, stdout=out, stderr=err, **kw)
+    if WIN and os.environ.get("TIMER_RES") == "1":   # the game's timer requests honoured while it shows no window
+        honour_timer_resolution(proc.pid)
     # a window the guard did not approve ends the run at once (whatever opened it)
     watch = desktop_guard.Watch(proc).start() if not window else None
 
