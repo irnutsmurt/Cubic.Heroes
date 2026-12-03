@@ -66,7 +66,8 @@ void dotheroes_set_dof_strength(int pct) __attribute__((weak));   /* ppfx_render
 void dotheroes_set_scaling(int sharp) __attribute__((weak));   /* ppfx_render.cpp (beta.7 G3): live */
 void dotheroes_set_texture_filtering(int ratio) __attribute__((weak));   /* ppfx_render.cpp (beta.7 G5): live */
 void dotheroes_set_shadow_detail(int high) __attribute__((weak));       /* ppfx_render.cpp (beta.7 G6a): live */
-void dotheroes_set_ambient_occlusion(int on) __attribute__((weak));     /* ppfx_render.cpp (beta.7 G6b): live */
+void dotheroes_set_ambient_occlusion(int on) __attribute__((weak));
+void dotheroes_set_hdr_highlights(int level) __attribute__((weak));   /* ppfx_render.cpp (beta.7 HDR H2): live */     /* ppfx_render.cpp (beta.7 G6b): live */
 void prompts_set_choice(const char* v);   /* prompts.cpp (M11.2g) */
 void cellPad_set_pad_binding(int game_bit, uint32_t pad_bits) __attribute__((weak));
 int cellPad_set_key_binding(int game_bit, const char* key_name) __attribute__((weak));
@@ -186,7 +187,11 @@ std::vector<Item> page_items(int p)
                  { "DOTHEROES_HDR", "HDR", { { "off", "Off" }, { "on", "On (when Windows HDR is on)" } }, 1, "off" },
                  { "DOTHEROES_HDR_BRIGHTNESS", "HDR brightness",
                    { { "auto", "Match Windows" }, { "100", "100 nits" }, { "150", "150 nits" }, { "203", "203 nits" },
-                     { "250", "250 nits" }, { "300", "300 nits" }, { "400", "400 nits" } }, 1, "auto" } };
+                     { "250", "250 nits" }, { "300", "300 nits" }, { "400", "400 nits" } }, 1, "auto" },
+                 /* beta.7 HDR (H2): the scene's highlights above the paper white, by strength; Off: H1's output */
+                 { "DOTHEROES_HDR_HIGHLIGHTS", "HDR highlights",
+                   { { "off", "Off (as SDR)" }, { "low", "Low" }, { "medium", "Medium" }, { "high", "High" } }, 1,
+                   "medium" } };
     case P_AUDIO:
         return { { "DOTHEROES_VOLUME_MASTER", "Master volume", percent(), 1, "100" },
                  { "DOTHEROES_VOLUME_MUSIC", "Music volume", percent(), 1, "100" },
@@ -378,6 +383,11 @@ int apply(const Item& it, const std::string& v)
         };
         const std::string h = now("DOTHEROES_HDR", "off"), b = now("DOTHEROES_HDR_BRIGHTNESS", "auto");
         rsx_vulkan_backend_request_hdr(h == "on" ? 1 : 0, b == "auto" ? 0.0f : (float)atof(b.c_str()), -1.0f, -1.0f);
+        return 1;
+    }
+    if (k == "DOTHEROES_HDR_HIGHLIGHTS") {   /* beta.7 HDR (H2) */
+        if (!dotheroes_set_hdr_highlights) return 0;
+        dotheroes_set_hdr_highlights(v == "off" ? 0 : v == "low" ? 1 : v == "high" ? 3 : 2);
         return 1;
     }
     if (k == "DOTHEROES_SCALING") {   /* beta.7 G3 */

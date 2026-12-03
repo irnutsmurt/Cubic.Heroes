@@ -4969,6 +4969,8 @@ static void page_settings()
         { "DOTHEROES_HDR_BRIGHTNESS", { { "auto", "Match Windows" }, { "100", "100 nits" }, { "150", "150 nits" },
                                         { "203", "203 nits" }, { "250", "250 nits" }, { "300", "300 nits" },
                                         { "400", "400 nits" } } },
+        { "DOTHEROES_HDR_HIGHLIGHTS", { { "off", "Off (as SDR)" }, { "low", "Low" }, { "medium", "Medium" },
+                                        { "high", "High" } } },                                         // beta.7 HDR (H2)
         { "DOTHEROES_TEXTURE_FILTERING", { { "game", "Game default" }, { "2", "2x anisotropic" }, { "4", "4x anisotropic" },
                                            { "8", "8x anisotropic" }, { "16", "16x anisotropic" } } },   // beta.7 G5
         { "DOTHEROES_SHADOW_DETAIL", { { "standard", "Standard" }, { "high", "High" } } },   // beta.7 G6a
