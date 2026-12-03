@@ -11,6 +11,10 @@ A difference from 30 fps is documented and tested; it is changed only when it br
 issue #15 did: it stopped an intended action). No global frame-time clamp, and the game is never run at 30 Hz as a
 whole.
 
+**The bosses' rule** (decided during the audit): the bosses keep the original's 30 Hz gameplay updates. The gates of
+beta.6 stay, and a boss class whose gameplay follows the frame rate is gated. Ordinary enemies and effects are not
+gated unless they break a mechanic. The audit of every boss is in section 10.
+
 ## 1. How the game keeps time [C, M]
 
 - **One measured frame time a frame.** The main loop turns sys_time_get_system_time into a frame time in seconds
@@ -32,6 +36,8 @@ whole.
 |---|---|---|---|---|
 | The first temple's guardian (head, segments) | -- | 4-6x faster with no correction [M] | yes | 30 Hz gate (R8, NATIVE_R8.md 9.6) |
 | The dark knight's body (temple 6, tower 6) | -- | fast moves x1.4-1.9, travel x1.5-1.8 [M] | yes | 30 Hz gate (B-012) |
+| B-012's eight other classes (the bees, the priest, the last enemy's body and falling pieces, four more) | -- | the last enemy drops its pieces a third less often; the bees zigzag [M] (sections 8-9) | yes (the last enemy's attacks) | B-012's gate, as in beta.6 |
+| The third temple's guardian (four classes) | -- | no difference measured, gated or not, once the test's own presses are taken out (section 10) | no | 30 Hz gate (the bosses' rule) |
 | A ledge's drop (issue #15) | drops | the drop check never fires southward [M] | yes | the check sees the step at its 30 fps size |
 | The hero's walk | 8.86-8.91 u/s (the step's 0.01 truncation) | 8.72 at 60 [M] | slower | step carry: 9.0 at every rate |
 | The cloud-rider's thunderbolt | falls 12.7 u/s | 0.40 an update, so 24.6 at 60, 49 at 120 [M] | no (section 3) | none |
@@ -111,19 +117,21 @@ drive put two dragons 6 units from a vulnerable hero at the castle front. He sto
   - gated, those four are drawn in 30 Hz steps [M]. (An earlier "about four times the original's count of one
     effect object" for the gated last enemy was a logging artifact, corrected in section 9: gated, the last enemy
     attacks as often as the original.)
-  - **Beta.6's gating stays until a removal is shown safe.** Sampled speeds don't decide it: for the second
-    temple's bees, two ways of measuring the same runs disagreed (a window's speed x1.18 at 144 without the gate,
-    each record's speed 10.0 against 12.0 u/s). The decision rests on combat outcomes instead (section 7).
-  - **The change for beta.7:** two classes run every frame, the last enemy's body (0x00FE5AE0) and its falling
-    pieces (0x00FE5940). The knight's gate keeps the other seven:
-    - the knight;
-    - the second temple's guardian (its bees: they zigzag when updated every frame, section 8);
-    - the priest;
-    - the four classes no fight measured (0x00FE4F80, 0x00FE45C0, 0x00FE5600, 0x00FE5C80).
-    DOTHEROES_TICK30_SHARED=1 gates all nine, as beta.6 does.
+  - **All nine stay gated in beta.7, as in beta.6.** The audit's candidate ran two of them every frame, the last
+    enemy's body (0x00FE5AE0) and its falling pieces (0x00FE5940). It drew them smoothly (section 8), but the last
+    enemy then dropped its falling pieces about a third less often than the original, and in 2 fights of 10 only
+    once in a whole fight (section 9). That changes how the fight plays, so the candidate was withdrawn. Gated again,
+    the last enemy attacks as often as the original at every rate (section 9).
+  - **Why the speeds didn't show it:** the last enemy and its pieces move at the same speed gated or not. What the
+    gate keeps is how often its attack logic runs, and the attacks follow it. Speeds sampled per object can't see
+    that (section 9).
+  - The bees stay gated as well: updated every frame they zigzag (section 8).
   - **The priest stays gated.** The boss suite's fight with him failed once at 144 when he was ungated (4 enemies
     left after 2700 s). But that fight never casts the Point Light, and he can only be hurt under it (M11_PLAN.md
     section 30). So that failure says nothing either way, and his fight isn't in the comparison.
+- **The third temple's guardian:** gated in beta.7 by the bosses' rule. Its four classes' updates (0x00216404,
+  0x0021BA04, 0x0020A5E8, 0x002D7594; v1.01 +8) go through the same 30 Hz gate. No collision handling is changed
+  (section 10).
 - **The ledge check:** needed (issue #15); under long frames the intended drop still happens [M].
 
 ## 6. The checks
@@ -146,7 +154,8 @@ Run with tests/boot_smoke.py at the rates to compare, the first run the referenc
 - the second temple and the second tower (the bees), and the last enemy;
 - the developer tools' fight (devfight), the hero armed as the story arms him; no death (a lethal hit leaves one
   unit);
-- each on the candidate build, with beta.6's gating (DOTHEROES_TICK30_SHARED=1) and with the candidate's.
+- each on the candidate build, with beta.6's gating (a switch of the candidate build, since removed) and with the
+  candidate's.
 
 **Schedule:**
 - v1.00: 30 fps, and 60 / 120 / 144 / alternating (30 and 144 fps every 6 s) in both modes; three rounds;
@@ -197,7 +206,8 @@ Run with tests/boot_smoke.py at the rates to compare, the first run the referenc
 - **Not run:** 120 fps on v1.01 (v1.00 covers it).
 
 **What the fights show** (see also section 9, which these measures didn't cover): in 111 fights, running the bees' and the last enemy's classes every frame changed no
-combat outcome measured. Only the last enemy's classes run every frame in beta.7 (section 8).
+combat outcome measured. These measures didn't count the last enemy's attacks; section 9 did, and the candidate was
+withdrawn: in beta.7 every class stays gated.
 
 ## 8. The visual check [M]
 
@@ -234,10 +244,10 @@ the frames' own variation.)
   gating, the game's own 30 fps updates) they turn back in 0.2 %. That is the jitter the check was for, so the bees
   stay gated.
 
-**The change kept** (beta7-timing): the knight's gate frees only the last enemy's body and falling pieces. Its
-effect on the last enemy's attacks is in section 9.
+**Not kept:** freeing the last enemy's body and falling pieces drew them smoothly but changed how often it attacks
+(section 9). Beta.7 keeps them gated, so they are drawn in 30 Hz steps as in beta.6.
 
-**Checked in the change's build** (v1.00 and v1.01 at 144, both drives, the 8 ms log):
+**Checked in the candidate's build** (v1.00 and v1.01 at 144, both drives, the 8 ms log):
 - the bees move on 11-13 % of frames (30 Hz steps, as with beta.6's gating);
 - the last enemy's body moves on 47-48 %, as when it ran every frame above. The log can't resolve frames shorter
   than its 8 ms.
@@ -263,7 +273,7 @@ They did not count objects.
   | 91 s fights | Fights | Pieces a minute (mean / median) | Waves a fight | Longest stretch without a wave (median / max) |
   |---|---|---|---|---|
   | 30 fps (the original's pace) | 10 | 103.2 / 106.0 | 5.4 (4-6) | 26 s / 34 s |
-  | 144 fps, beta.6's gating (DOTHEROES_TICK30_SHARED=1) | 8 | 94.8 / 99.8 | 5.0 (3-7) | 23 s / 36 s |
+  | 144 fps, beta.6's gating | 8 | 94.8 / 99.8 | 5.0 (3-7) | 23 s / 36 s |
   | 144 fps, the last enemy every frame (beta.7's candidate) | 10 | 65.9 / 76.1 | 3.5 (1-5) | 35 s / 71 s |
 
 - **Gated** (beta.6), the last enemy drops its pieces as often as the original.
@@ -271,6 +281,107 @@ They did not count objects.
   71 s without one.
 - **The 111 fights of section 7 measured hits on the hero and the fight's length, not this:** the hits on the hero
   were the same (1.9 and 1.8 a minute).
-- **The decision is the owner's:** whether the last enemy's body and falling pieces go back under the gate for
-  beta.7.
+- **Decided: gated again**, as in beta.6. All bosses keep the original's 30 Hz gameplay updates.
+- **Checked after the re-gate:** development builds of beta7-timing, the last enemy's 91 s fight, four fights a rate.
+
+  | Program | 30 fps | 60 fps | 120 fps | 144 fps |
+  |---|---|---|---|---|
+  | v1.00, waves a fight | 4.0 | 6.8 | 4.5 | 5.5 |
+  | v1.01, waves a fight | 4.0 | 4.8 | 5.0 | 5.5 |
+
+  - A wave is always 28-30 pieces, each with one companion (0x00FE5A10).
+  - The fights a cell (v1.00 / v1.01): 30 fps 5, 3, 3, 5 / 3, 4, 4, 5; 60 fps 8, 10, 6, 3 / 4, 5, 4, 6; 120 fps 5, 6,
+    4, 3 / 7, 4, 5, 4; 144 fps 4, 7, 5, 6 / 6, 5, 5, 6.
+  - Against the original's 5.4 a fight (4-6, ten fights), every cell's mean is 4.0-6.8. None shows the freed
+    candidate's shortfall (3.5, with fights of 1 and 2 waves).
+  - The spread is the boss's own: it chooses its attacks at random. v1.00 at 60 fps had the widest, 3-10 waves, and
+    the longest stretch without one, 61 s, in its 3-wave fight.
+
+## 10. The bosses, audited one by one [M, C]
+
+**What was run:** every boss encounter the developer tools list (15), on development builds of beta7-timing with
+every gate in place, v1.00 and v1.01:
+- the six temples' guardians and the last enemy (tests/scripts/fps_bosses.drive): 30 and 144 fps three times a
+  version, 60 and 120 once;
+- the priest (the tower's seventh) and the battle at the castle, and the tower's six rematches: 30 and 144 fps twice
+  a version;
+- 40 s a fight, the hero invulnerable; the characters near him logged every 8 ms.
+
+**What was counted:**
+- **Creations:** with DOTHEROES_DEV_ACTOR_BIRTHS=1 the actor log also writes a record when an object first enters the
+  list of characters near the hero. tests/fps_boss_attacks.py counts them a minute, per boss and class, two ways:
+  - entries;
+  - distinct objects.
+  An object that leaves the list and comes back counts again as an entry, more often at a high frame rate, though no
+  object more exists (the castle's single 0x00FE4070: 2-5 entries at 30 fps, 9-10 at 144). So a class is flagged
+  only when both measures leave the 30 fps runs' range.
+- **Movement:** tests/fps_actors.py's speed while moving, per class.
+  - Its "travel" (the path a second) grows at 144 fps for every class: x2.1 for the ordinary enemies' 0x00FE4500 at
+    the same speed, 4.99 against 5.04 u/s.
+  - That is the 8 ms log against 6.9 ms frames, not movement. The speeds decide.
+
+**Creations:** 48 boss-and-class rows, one flag. v1.01's last enemy, 0x00FE5A10 at 120 fps, came from a single 40 s
+segment. The last enemy's 91 s fights contradict it (section 9).
+
+**Movement:**
+- Every boss class moves at its 30 fps speed at 60, 120 and 144, within the runs' spread. Tower 4's and tower 6's
+  single flags lie within their 30 fps runs' own spread.
+- The one exception was the third temple's guardian, below.
+
+**The gates in beta.7:**
+
+| Encounter | Gated classes (their update) | Not gated, measured time-correct |
+|---|---|---|
+| Temple 1, tower 1 | the head 0x00FE4690 (func_001E47C4), the segments 0x00FE4760 (func_001F2DC0) | -- |
+| Temple 2, tower 2 | the bees 0x00FE4830 (B-012) | 0x00FE4900, 0x00FE49D0 |
+| Temple 3, tower 3 | 0x00FE4AA0, 0x00FE4B70, 0x00FE4C40, 0x00FE5DA8 (their own four, below) | -- |
+| Temple 4, tower 4 | 0x00FE4F80 (B-012) | 0x00FE5E00 |
+| Temple 5, tower 5 | -- | the guardian 0x00FE5120 (x0.91-0.95 its 30 fps speed), 0x00FE5E00 (x1.07-1.09) |
+| Temple 6, tower 6 | the dark knight 0x00FE52C0 (B-012) | its parts 0x00FE5390, 0x00FE5460 (they follow its body) |
+| The priest (tower 7) | 0x00FE5530 (B-012) | -- |
+| The castle | -- | -- (its fight's objects are ordinary enemies) |
+| The last enemy | its body 0x00FE5AE0, its falling pieces 0x00FE5940 (B-012) | 0x00FE56D0, 0x00FE5A10 (the pieces' companions, one each), 0x00FE5BB0 |
+
+B-012 (func_002C8300) is also the update of 0x00FE45C0, 0x00FE5600 and 0x00FE5C80, gated with it; no fight showed
+them.
+
+**The third temple's guardian:**
+- **The first lead:** its part 0x00FE4AA0 moved at 1.6 u/s at 30 and 60 fps and at 3.2 in most runs at 120 and 144,
+  gated or not.
+- **Its two phases** (the part's fields, read in the game: life +0x5BC, a float mode +0x5C4 and speed +0x5C8):
+  - phase 1: life 300, mode 1.0, 1.6 u/s;
+  - **phase 2**, the guardian's own reaction to a hit: its damage handler (func_00215020) takes 16 life and sets
+    mode 2.0 and speed 3.2.
+  Gated, each phase keeps its speed at every rate: 0.053 and 0.107 units a 30 Hz step.
+- **The hit in the test came from the test.** The fight opens with a cutscene that has nothing to page (a SKIP
+  prompt), but the drive's `devpage` went on pressing CROSS, the sword button, every 1.2 s until the tools' event
+  state cleared. That happened after the fight had begun.
+  - A press then swung the full-life sword, and its beam hit the guardian. The hit arrives through the guardian's
+    collision callback (func_0021BFC4) in the frame after the guardian's first update.
+  - The frames show the beam, and the hero is knocked back to the door (z about -24).
+  - How often a press landed there depended on the frame rate. With presses at a fixed pace, the same happened at
+    30 fps in every run.
+- **Entered with no press:** the cutscene left to play, 20 s standing, then aimed swings (the drive's `devfight`),
+  v1.00, two runs a rate.
+
+  | Rate | Phase 1 while standing | Phase 2 after the aimed swings |
+  |---|---|---|
+  | 30 | 2 of 2 | 2 of 2 |
+  | 60 | 2 of 2 | 2 of 2 |
+  | 120 | 2 of 2 | 2 of 2 |
+  | 144 | 2 of 2 | 2 of 2 |
+
+  Standing 45 s with no press: phase 1 in 8 runs of 8 (30, 60, 120 and 144, twice each).
+- **The original, in RPCS3** (v1.00 at 30 fps; the same save; the guardian's fields read from RPCS3's memory):
+  - standing after the cutscene: phase 1 for the whole 77 s, two runs;
+  - an aimed swing: phase 2 at once (life 300 -> 284, mode 2.0, speed 3.2), two runs;
+  - the drive's pattern, CROSS every 1.2 s from the door: phase 2 0.7 s after the guardian appears, as in the port.
+
+  The port and the original behave alike: the early phase 2 was the test's presses.
+- **What beta.7 does:** the guardian's four classes, each with an update of its own (slot 8), are gated by the
+  bosses' rule: func_00216404, func_0021BA04, func_0020A5E8, func_002D7594 (v1.01: +8). No collision handling is
+  changed.
+- **The save that reaches its door:**
+  - the boss door opens on event flag 227, which the boss key's chest sets (the first temple's: 225);
+  - CONTINUE in a temple returns to that floor's entrance, wherever the save was made.
 
