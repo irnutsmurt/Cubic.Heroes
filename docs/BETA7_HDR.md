@@ -121,10 +121,24 @@ Brightness above the paper white is H2's.
   away): forced HDR10 gives an A2B10G10R10 / ST 2084 swapchain, forced scRGB an RGBA16F / extended-linear one, and
   HDR "On" with Windows' HDR off stays SDR with its log line. The validation layer reports nothing from the HDR path
   (the same warnings in all three runs, SDR included, from the game's translated programs).
-- **Still to do for H1:** the encode pass's cost at 4K (the target: at most 0.2 ms on the RTX 3070); the RPCS3
-  reference scenes and the settings/nav tests with HDR off (SDR unchanged); **the owner's on-screen check with
-  Windows' HDR switched on** for the main display: the game against the SDR second display, the shadows not washed
-  out, the brightness setting.
+- **The encode's cost** (ps3recomp 0184: two GPU timestamps around the pass, the first once every earlier command is
+  done; PS3RECOMP_VK_HDR_TEST_SIZE so the game renders at 720p and the GPU is otherwise idle -- at higher rendering
+  resolutions the native renderer's own queue overlaps the pass and the timestamps measure elapsed time, not its cost).
+  Means of 30 encodes, about 100 readings each; the low cluster (full clocks) and the median (a lightly loaded offscreen
+  run lets the GPU lower its clocks now and then):
+
+  | Output | HDR10 | scRGB |
+  |---|---|---|
+  | 1920x1080 | 0.040 ms (median 0.07) | 0.034 ms (median 0.06) |
+  | 2560x1440 | 0.067 ms (median 0.10) | 0.053 ms (median 0.10) |
+  | 3840x2160 | 0.144 ms (median 0.21) | 0.109 ms (median 0.15) |
+
+  HDR10 at 4K is at the RTX 3070's memory bandwidth for the pass (66 MB read and written: 0.147 ms at 448 GB/s). The
+  encode is the whole of HDR's extra cost: the frame's blit and the overlays go into the compose image instead of the
+  swapchain's image, as many bytes as before.
+- **Still to do for H1:** the RPCS3 reference scenes and the settings/nav tests with HDR off (SDR unchanged); **the
+  owner's on-screen check with Windows' HDR switched on** for the main display: the game against the SDR second
+  display, the shadows not washed out, the brightness setting.
 
 **Acceptance** (docs/M13_PLAN.md section 7, M13.2, with the measure refined): the offscreen decode of the HDR output
 equals SDR-match (delta E ITP under 1, every HDR10 code within one); HDR10 and scRGB agree; switching HDR on or off
