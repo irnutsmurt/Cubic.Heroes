@@ -68,9 +68,10 @@ From DXGI (`IDXGIOutput6::GetDesc1`) and DisplayConfig (advanced colour, SDR whi
 
 - With Windows HDR off the Vulkan surface still lists HDR10 and scRGB on this PC [M, patch 0180's report], so whether
   HDR is on is taken from Windows (DXGI's colour space), never from the surface's list.
-- **Still to measure: the same with Windows HDR on** (the colour space G2084/P2020, the real SDR white level, the
-  surface's list), which needs Windows' HDR switched on for the main display -- the owner's system setting, in the
-  on-screen session that checks H1.
+- **With Windows HDR on** for the main display (switched on 2026-12-03 at the owner's word, through DisplayConfig's
+  advanced-colour switch -- Settings > Display > Use HDR) [M]: colour space **G2084/P2020**, advanced colour enabled,
+  **10 bits a channel**, **SDR white level 240 nits** (the owner's "SDR content brightness": the paper white "Match
+  Windows" gives); the range as before (0.01 / 1499 / 799 nits). The second display stays SDR (G22/P709, 80 nits).
 - **Linux:** the Linux instance's capability matrix (KDE Plasma on Wayland, Mesa, the Vega 8's SDR panel) is its part
   (docs/M13_PLAN.md 2.3).
 
