@@ -88,9 +88,9 @@ def main():
 
     disp = DISPLAY.findall(err)
     white = int(disp[0][1]) if disp else 0
-    check(bool(disp) and all(s == "on" for s, _ in disp),
+    check(a.scrgb or (bool(disp) and all(s == "on" for s, _ in disp)),
           f"the window's display: Windows HDR {', '.join(s for s, _ in disp) or 'never reported'}"
-          f" (SDR white {white} nits)")
+          f" (SDR white {white} nits){' -- scRGB forced: not asked' if a.scrgb else ''}")
 
     # the swapchains and the paper whites, in the log's order
     events = []
