@@ -1,0 +1,50 @@
+From 80892a4791a27699120a6c57d6eff23b3077f8a0 Mon Sep 17 00:00:00 2001
+From: giteaguy <73799093+irnutsmurt@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 11:05:39 -0800
+Subject: [PATCH] rsx_vulkan_backend: the HDR output's paper white said in the
+ log at each change (beta.7 H1)
+
+While HDR is out, the paper white the encode uses is logged once per change -- the HDR brightness setting changed live,
+or Windows' SDR content brightness under "Match Windows" -- and again after HDR is switched back on: a live brightness
+change can be checked from the log, as the swapchain's output already can.
+---
+ libs/video/rsx_vulkan_backend.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index affa6bf..15b1eff 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -2278,6 +2278,7 @@ typedef struct {
+     int os_recheck;               /* the window moved or the display changed: query at the next pump */
+     int failed;                   /* an HDR swapchain's objects could not be made: SDR from then on */
+     int said;                     /* "HDR asked, not offered": said once */
++    float said_paper;             /* the paper white last said in the log while HDR is out (0: none since HDR began) */
+     /* the offscreen test (PS3RECOMP_VK_HDR_TEST) */
+     int tmode, tevery, tpending;
+     char tpath[400];
+@@ -2563,6 +2564,7 @@ static void vk_hdr_release_swapchain(void)
+     s_hdr.nviews = 0;
+     vk_hdr_free_image(&s_hdr.compose);
+     __atomic_store_n(&s_hdr.on, 0, __ATOMIC_RELEASE);
++    s_hdr.said_paper = 0.0f;
+ }
+ 
+ /* the metadata (VK_EXT_hdr_metadata, where enabled): BT.709's primaries (the picture's), the display's range, the
+@@ -3640,7 +3642,12 @@ static void vk_present_window(void)
+         b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+         pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                               0, 0, NULL, 0, NULL, 1, &b);
+-        if (s_hdr.meta_ok && vk_hdr_paper() != s_hdr.meta_paper) vk_hdr_metadata();
++        const float paper = vk_hdr_paper();
++        if (paper != s_hdr.said_paper) {   /* said once a change: the setting, or Windows' SDR white level ("auto") */
++            s_hdr.said_paper = paper;
++            VK_LOG("HDR output: paper white %.0f nits\n", paper);
++        }
++        if (s_hdr.meta_ok && paper != s_hdr.meta_paper) vk_hdr_metadata();
+         vk_hdr_record(cb, hdr == 1 ? 0 : 1, s_hdr.fbs[idx], s_hdr.set_win, s_vk.sc_extent.width,
+                       s_vk.sc_extent.height, hdr);
+     } else {
+-- 
+2.56.0.windows.3
+
