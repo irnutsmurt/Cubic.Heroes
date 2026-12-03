@@ -140,6 +140,11 @@ Brightness above the paper white is H2's.
   HDR10 at 4K is at the RTX 3070's memory bandwidth for the pass (66 MB read and written: 0.147 ms at 448 GB/s). The
   encode is the whole of HDR's extra cost: the frame's blit and the overlays go into the compose image instead of the
   swapchain's image, as many bytes as before.
+- **The HDR-off path, read against the code before 0182** [C]: the swapchain's format and usage, the present, its
+  barriers and wait stage, and the overlays' target are as before; the HDR helpers return at once. One regression was
+  found and fixed: 0183 placed its window-move check (the HDR display recheck) in the window-event chain ahead of the
+  windowed-mode branch, so a move no longer recorded the window's place kept for the next session, with HDR on or off;
+  **patch 0185** makes it a statement of its own, the chain as before 0182 (the series applies in full, 185 patches).
 - **Still to do for H1:** the RPCS3 reference scenes and the settings/nav tests with HDR off (SDR unchanged); **the
   owner's on-screen check with Windows' HDR switched on** for the main display: the game against the SDR second
   display, the shadows not washed out, the brightness setting.
