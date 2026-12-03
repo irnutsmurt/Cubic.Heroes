@@ -171,12 +171,6 @@ std::vector<Item> page_items(int p)
                  /* beta.7: below the window's size, smooth (bilinear) or sharp (whole pixels); live */
                  { "DOTHEROES_SCALING", "Scaling", { { "smooth", "Smooth" }, { "sharp", "Sharp (whole pixels)" } }, 1,
                    "smooth" },
-                 /* beta.7 HDR (H1): HDR output where Windows' HDR is on for the window's display, its brightness of
-                  * normal scenes (the paper white: Windows' own SDR content brightness, or nits); live */
-                 { "DOTHEROES_HDR", "HDR", { { "off", "Off" }, { "on", "On (when Windows HDR is on)" } }, 1, "off" },
-                 { "DOTHEROES_HDR_BRIGHTNESS", "HDR brightness",
-                   { { "auto", "Match Windows" }, { "100", "100 nits" }, { "150", "150 nits" }, { "203", "203 nits" },
-                     { "250", "250 nits" }, { "300", "300 nits" }, { "400", "400 nits" } }, 1, "auto" },
                  /* beta.7 (#18): live; 100% the game's own look, 0% none */
                  { "DOTHEROES_DOF_STRENGTH", "Depth of field", percent(), 1, "100" },
                  /* beta.7 G5: anisotropic filtering of the 3D scene's textures; live */
@@ -186,7 +180,13 @@ std::vector<Item> page_items(int p)
                  /* beta.7 G6: the shadow maps at twice the game's size; contact shading at half resolution; live */
                  { "DOTHEROES_SHADOW_DETAIL", "Shadow detail", { { "standard", "Standard" }, { "high", "High" } }, 1,
                    "standard" },
-                 { "DOTHEROES_SHADOW_OCCLUSION", "Ambient occlusion", { { "off", "Off" }, { "on", "On" } }, 1, "off" } };
+                 { "DOTHEROES_SHADOW_OCCLUSION", "Ambient occlusion", { { "off", "Off" }, { "on", "On" } }, 1, "off" },
+                 /* beta.7 HDR (H1): HDR output where Windows' HDR is on for the window's display, its brightness of
+                  * normal scenes (the paper white: Windows' own SDR content brightness, or nits); live */
+                 { "DOTHEROES_HDR", "HDR", { { "off", "Off" }, { "on", "On (when Windows HDR is on)" } }, 1, "off" },
+                 { "DOTHEROES_HDR_BRIGHTNESS", "HDR brightness",
+                   { { "auto", "Match Windows" }, { "100", "100 nits" }, { "150", "150 nits" }, { "203", "203 nits" },
+                     { "250", "250 nits" }, { "300", "300 nits" }, { "400", "400 nits" } }, 1, "auto" } };
     case P_AUDIO:
         return { { "DOTHEROES_VOLUME_MASTER", "Master volume", percent(), 1, "100" },
                  { "DOTHEROES_VOLUME_MUSIC", "Music volume", percent(), 1, "100" },
