@@ -182,7 +182,8 @@ static struct {
 
 static void tick30_log_call(uint32_t obj, uint32_t frame, float dt, int due, void (*body)(ppu_context*))
 {
-    const char* what = body == func_001E47C4 ? "head" : body == func_002C8300 ? "knight" : "segment";
+    const char* what = body == func_001E47C4 ? "head" : body == func_002C8300 ? "knight"
+                     : body == func_00216404 || body == func_0021BA04 || body == func_0020A5E8 || body == func_002D7594 ? "temple3" : "segment";
     int k = -1, free_k = -1;
     for (int i = 0; i < 16; i++) {
         if (g_t30.obj[i].obj == obj) { k = i; break; }
@@ -263,6 +264,14 @@ extern "C" int dotheroes_tick30_boss_head(ppu_context* ctx) { return tick30_gate
  * bosses keep the original's 30 Hz gameplay updates. Freed in beta.7's timing audit, the last enemy dropped its
  * falling pieces about a third less often and the bees zigzagged (docs/BETA7_TIMING.md sections 8-10). */
 extern "C" int dotheroes_tick30_knight_body(ppu_context* ctx) { return tick30_gate(ctx, func_002C8300); }   /* B-012 */
+/* The third temple's guardian: its four classes' updates (vtables 0x00FE4B70, 0x00FE4C40, 0x00FE4AA0, 0x00FE5DA8,
+ * slot 8; each update is its class's alone), gated by the bosses' rule -- the original's 30 Hz updates. Ungated, no
+ * difference was measured once the test's own presses were taken out; its double speed is its second phase, which a
+ * hit starts at any rate, as on the original (docs/BETA7_TIMING.md section 10). */
+extern "C" int dotheroes_tick30_temple3_a(ppu_context* ctx) { return tick30_gate(ctx, func_00216404); }
+extern "C" int dotheroes_tick30_temple3_b(ppu_context* ctx) { return tick30_gate(ctx, func_0021BA04); }
+extern "C" int dotheroes_tick30_temple3_c(ppu_context* ctx) { return tick30_gate(ctx, func_0020A5E8); }
+extern "C" int dotheroes_tick30_temple3_d(ppu_context* ctx) { return tick30_gate(ctx, func_002D7594); }
 
 /* Issue #15: see g_dotheroes_fallpoint30. func_00319AE0 (this, the FallPoint; r4, the object in contact). */
 extern "C" { int g_dotheroes_fallpoint30 = 1; }

@@ -86,6 +86,8 @@ def actors(d):
         data = f.read()
     for i in range(0, len(data) - ACTOR.size + 1, ACTOR.size):
         t, ea, vt, x, y, z = ACTOR.unpack_from(data, i)
+        if vt & 0x80000000:   # DOTHEROES_DEV_ACTOR_BIRTHS's first-sight records: not a position
+            continue
         out[ea].append((t / 1e9, vt, x, y, z))
     for rs in out.values():
         rs.sort()
