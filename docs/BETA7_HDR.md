@@ -121,7 +121,10 @@ Brightness above the paper white is H2's.
 - **The window's path, on screen** (three short windowed runs with the Khronos validation layer, logs only, the owner
   away): forced HDR10 gives an A2B10G10R10 / ST 2084 swapchain, forced scRGB an RGBA16F / extended-linear one, and
   HDR "On" with Windows' HDR off stays SDR with its log line. The validation layer reports nothing from the HDR path
-  (the same warnings in all three runs, SDR included, from the game's translated programs).
+  (the same warnings in all three runs, SDR included, from the game's translated programs). **With Windows' HDR on**
+  for the main display, HDR "On" (no override): "the window's display: Windows HDR on (0-1499 nits, SDR white 240
+  nits)", then an HDR10 swapchain (A2B10G10R10, ST 2084) -- the detection, the paper white "Match Windows" (240 nits)
+  and the output as designed; the validation layer as before.
 - **The encode's cost** (ps3recomp 0184: two GPU timestamps around the pass, the first once every earlier command is
   done; PS3RECOMP_VK_HDR_TEST_SIZE so the game renders at 720p and the GPU is otherwise idle -- at higher rendering
   resolutions the native renderer's own queue overlaps the pass and the timestamps measure elapsed time, not its cost).
