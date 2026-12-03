@@ -38,6 +38,7 @@ gated unless they break a mechanic. The audit of every boss is in section 10.
 | The dark knight's body (temple 6, tower 6) | -- | fast moves x1.4-1.9, travel x1.5-1.8 [M] | yes | 30 Hz gate (B-012) |
 | B-012's eight other classes (the bees, the priest, the last enemy's body and falling pieces, four more) | -- | the last enemy drops its pieces a third less often; the bees zigzag [M] (sections 8-9) | yes (the last enemy's attacks) | B-012's gate, as in beta.6 |
 | The third temple's guardian (four classes) | -- | no difference measured, gated or not, once the test's own presses are taken out (section 10) | no | 30 Hz gate (the bosses' rule) |
+| The last enemy's three other classes | -- | 0x00FE56D0 sometimes 3.4-7.0 u/s at 144 against 1.5-2.7 at 30 [M] (section 10) | the boss's behaviour | 30 Hz gate (the bosses' rule) |
 | A ledge's drop (issue #15) | drops | the drop check never fires southward [M] | yes | the check sees the step at its 30 fps size |
 | The hero's walk | 8.86-8.91 u/s (the step's 0.01 truncation) | 8.72 at 60 [M] | slower | step carry: 9.0 at every rate |
 | The cloud-rider's thunderbolt | falls 12.7 u/s | 0.40 an update, so 24.6 at 60, 49 at 120 [M] | no (section 3) | none |
@@ -340,7 +341,7 @@ segment. The last enemy's 91 s fights contradict it (section 9).
 | Temple 6, tower 6 | the dark knight 0x00FE52C0 (B-012) | its parts 0x00FE5390, 0x00FE5460 (they follow its body) |
 | The priest (tower 7) | 0x00FE5530 (B-012) | -- |
 | The castle | -- | -- (its fight's objects are ordinary enemies) |
-| The last enemy | its body 0x00FE5AE0, its falling pieces 0x00FE5940 (B-012) | 0x00FE56D0, 0x00FE5A10 (the pieces' companions, one each), 0x00FE5BB0 |
+| The last enemy | its body 0x00FE5AE0, its falling pieces 0x00FE5940 (B-012); 0x00FE56D0, 0x00FE5BB0 and the pieces' companions 0x00FE5A10 (their own three, below) | -- |
 
 B-012 (func_002C8300) is also the update of 0x00FE45C0, 0x00FE5600 and 0x00FE5C80, gated with it; no fight showed
 them.
@@ -384,4 +385,25 @@ them.
 - **The save that reaches its door:**
   - the boss door opens on event flag 227, which the boss key's chest sets (the first temple's: 225);
   - CONTINUE in a temple returns to that floor's entrance, wherever the save was made.
+
+**The last enemy's three other classes:**
+- **The finding:** they were ungated through beta.6, and each has an update of its own (slot 8): 0x00FE56D0
+  (func_0027CB90, fifteen objects), 0x00FE5BB0 (func_0029E738) and the falling pieces' companions 0x00FE5A10
+  (func_002938E0).
+  - 0x00FE56D0 moves at a few speeds (about 1.2, 1.5, 1.8, 2.3 u/s), and the mix varies from fight to fight.
+  - Above 30 fps its median a fight sometimes left the 30 fps range: 3.43 and 3.44 u/s in 2 of 6 v1.00 fights at 144
+    on Linux, 5.36 and 6.96 in 2 of 6 runs at 144 on Windows, against 1.5-2.7 at 30.
+- **Gated** (91 s fights, 3 a rate a version), 0x00FE56D0's median a fight:
+
+  | Program | 60 fps | 120 fps | 144 fps |
+  |---|---|---|---|
+  | v1.00 | 1.82-2.27 | 1.83-2.29 | 1.83-2.20 |
+  | v1.01 | 1.82-2.28 | 1.53-2.29 | 2.28-2.29 |
+
+  None above 2.29 at any rate.
+- **The waves, gated:** 6.3 and 6.0 a fight at 120 (v1.00, v1.01) and 5.7 and 4.3 at 144, the longest stretch without
+  one 24-44 s.
+- **Long stretches at 30:** at 30 fps (ungated: the gate is off at the original pacing) the same drive also had
+  stretches of 46 and 52 s, so long stretches happen at the original's own rate.
+- **What beta.7 does:** the three are gated with the body and falling pieces, by the bosses' rule (v1.01: +8).
 

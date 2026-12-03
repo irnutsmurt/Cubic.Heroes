@@ -11,6 +11,9 @@
 #define func_0020A5E8 func_0020A5F0
 #define func_00216404 func_0021640C
 #define func_0021BA04 func_0021BA0C
+#define func_0027CB90 func_0027CB98
+#define func_002938E0 func_002938E8
+#define func_0029E738 func_0029E740
 #define func_002C8300 func_002C8308
 #define func_002D7594 func_002D759C
 #define func_00319AE0 func_00319AE8
