@@ -4965,6 +4965,10 @@ static void page_settings()
                                     { "custom", "Custom" } } },
         { "DOTHEROES_PERF_OVERLAY", { { "off", "Off" }, { "fps", "Frame rate" }, { "graph", "Frame rate and times" } } },
         { "DOTHEROES_SCALING", { { "smooth", "Smooth" }, { "sharp", "Sharp (whole pixels)" } } },   // beta.7 G3
+        { "DOTHEROES_HDR", { { "off", "Off" }, { "on", "On (when Windows HDR is on)" } } },          // beta.7 HDR (H1)
+        { "DOTHEROES_HDR_BRIGHTNESS", { { "auto", "Match Windows" }, { "100", "100 nits" }, { "150", "150 nits" },
+                                        { "203", "203 nits" }, { "250", "250 nits" }, { "300", "300 nits" },
+                                        { "400", "400 nits" } } },
         { "DOTHEROES_TEXTURE_FILTERING", { { "game", "Game default" }, { "2", "2x anisotropic" }, { "4", "4x anisotropic" },
                                            { "8", "8x anisotropic" }, { "16", "16x anisotropic" } } },   // beta.7 G5
         { "DOTHEROES_SHADOW_DETAIL", { { "standard", "Standard" }, { "high", "High" } } },   // beta.7 G6a

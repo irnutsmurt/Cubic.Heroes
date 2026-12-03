@@ -57,6 +57,8 @@ int cellPad_ui_device(void);
 void dotheroes_host_pause(int on);
 void ps3_host_quit(const char* why);
 void rsx_vulkan_backend_request_display(int mode, int vsync) __attribute__((weak));
+/* beta.7 HDR (H1): mode 0 off, 1 on where Windows' HDR is on for the window's display; the paper white (0 "auto") */
+void rsx_vulkan_backend_request_hdr(int mode, float paper_nits, float peak_nits, float min_nits) __attribute__((weak));
 void nsm_set_volumes(float master, float music, float effects, int mute) __attribute__((weak));
 int dotheroes_set_frame_limit(const char* value);   /* main.cpp: 1 when applied at once */
 int dotheroes_set_render_resolution(const char* value, const char* custom);   /* main.cpp (M11.2f): live */
@@ -169,6 +171,12 @@ std::vector<Item> page_items(int p)
                  /* beta.7: below the window's size, smooth (bilinear) or sharp (whole pixels); live */
                  { "DOTHEROES_SCALING", "Scaling", { { "smooth", "Smooth" }, { "sharp", "Sharp (whole pixels)" } }, 1,
                    "smooth" },
+                 /* beta.7 HDR (H1): HDR output where Windows' HDR is on for the window's display, its brightness of
+                  * normal scenes (the paper white: Windows' own SDR content brightness, or nits); live */
+                 { "DOTHEROES_HDR", "HDR", { { "off", "Off" }, { "on", "On (when Windows HDR is on)" } }, 1, "off" },
+                 { "DOTHEROES_HDR_BRIGHTNESS", "HDR brightness",
+                   { { "auto", "Match Windows" }, { "100", "100 nits" }, { "150", "150 nits" }, { "203", "203 nits" },
+                     { "250", "250 nits" }, { "300", "300 nits" }, { "400", "400 nits" } }, 1, "auto" },
                  /* beta.7 (#18): live; 100% the game's own look, 0% none */
                  { "DOTHEROES_DOF_STRENGTH", "Depth of field", percent(), 1, "100" },
                  /* beta.7 G5: anisotropic filtering of the 3D scene's textures; live */
@@ -361,6 +369,17 @@ int apply(const Item& it, const std::string& v)
         return dotheroes_set_render_resolution(v.c_str(), c != g_vals.end() ? c->second.c_str() : "");
     }
     if (k.rfind("DOTHEROES_VOLUME_", 0) == 0 || k == "DOTHEROES_MUTE") { apply_volumes(); return nsm_set_volumes ? 1 : 0; }
+    if (k == "DOTHEROES_HDR" || k == "DOTHEROES_HDR_BRIGHTNESS") {   /* beta.7 HDR (H1): both, as now set */
+        if (!rsx_vulkan_backend_request_hdr) return 0;
+        auto now = [&](const char* key, const char* d) {
+            if (k == key) return v;
+            auto f = g_vals.find(key);
+            return f != g_vals.end() && !f->second.empty() ? f->second : std::string(d);
+        };
+        const std::string h = now("DOTHEROES_HDR", "off"), b = now("DOTHEROES_HDR_BRIGHTNESS", "auto");
+        rsx_vulkan_backend_request_hdr(h == "on" ? 1 : 0, b == "auto" ? 0.0f : (float)atof(b.c_str()), -1.0f, -1.0f);
+        return 1;
+    }
     if (k == "DOTHEROES_SCALING") {   /* beta.7 G3 */
         if (!dotheroes_set_scaling) return 0;
         dotheroes_set_scaling(v == "sharp");
