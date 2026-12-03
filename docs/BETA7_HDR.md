@@ -75,7 +75,7 @@ From DXGI (`IDXGIOutput6::GetDesc1`) and DisplayConfig (advanced colour, SDR whi
 - **Linux:** the Linux instance's capability matrix (KDE Plasma on Wayland, Mesa, the Vega 8's SDR panel) is its part
   (docs/M13_PLAN.md 2.3).
 
-## 2. H1: HDR output, SDR-matched (implemented; the owner's on-screen check to come)
+## 2. H1: HDR output, SDR-matched (accepted by the owner, 2026-12-03)
 
 **What H1 is:** a real HDR10 (PQ, BT.2020) or scRGB signal, encoded by us. The game's finished picture is decoded from
 its gamma 2.2 to linear light, placed at a calibrated paper white, converted from BT.709 to BT.2020 and PQ-encoded
@@ -172,11 +172,137 @@ Brightness above the paper white is H2's.
     a windowed game with VSync then presented at about 4 fps with the GPU idle -- the same with a build without the HDR
     code -- and one reference scene (the corridor's reflection) failed on it. With the screens on, all passed. Windowed
     runs now hold a display request (and check the frame times) for their duration.
-- **Still to do for H1:** **the owner's on-screen check with Windows' HDR switched on** for the main display: the game
-  against the SDR second display, the shadows not washed out, the brightness setting. A cosmetic log wording: the
-  display capability report (patch 0180, before H1) still says "HDR output not used" just before HDR output starts.
+- **The owner's on-screen check** (2026-12-03, Windows' HDR on for the main display, the test installation in HDR):
+  accepted -- the picture as expected on their HDR display. Still open, cosmetic: the display capability report (patch
+  0180, before H1) says "HDR output not used" just before HDR output starts.
 
 **Acceptance** (docs/M13_PLAN.md section 7, M13.2, with the measure refined): the offscreen decode of the HDR output
 equals SDR-match (delta E ITP under 1, every HDR10 code within one); HDR10 and scRGB agree; switching HDR on or off
 never builds a game pipeline (the encode's are our own two); at most 0.2 ms on the RTX 3070 at 4K; with HDR off the
 frame is unchanged; the owner's on-screen check on the HDR display.
+
+## 3. H2: HDR highlights (implemented; for the owner's review)
+
+The owner's order (2026-12-03, after accepting H1): highlights above the paper white from the game's own 16-bit float
+data -- sunlight, fire, magic, reflections and bloom where the rendering supports them -- never by brightening the
+finished 8-bit picture; the game's art direction, tone mapping and every composite variant kept, no colour, contrast,
+saturation or atmosphere changed; H1's output kept as the baseline with an adjustable strength including Off; SDR
+exactly as it is and at no cost with HDR off; the Flame Temple, the Flame Wand and the fireballs watched (issue #20's
+glare must not come back); comparison pictures viewable on SDR screens with luminance figures; HDR10 and scRGB, live
+switching, brightness, menus, HUD, movies and display changes tested; GPU cost at 1080p, 1440p and 4K.
+
+### 3.1 Where the game's highlights are [M]
+
+A survey (2026-12-03, offscreen, v1.00; the composite's inputs dumped at 19 places -- the castle front, two fields, the
+castle's interior, the first temple's rooms, temple 6, the tower, the Flame Temple's entrance and two of its rooms, the
+Aqua Temple's pool and second room, the Flame Temple's guardian and the last enemy -- and a census of the composite's
+programs; the game's programs and figures read on this machine only):
+
+- **Two composite structures** (by their programs' structure, constants aside): the overworld's, and one shared by every
+  dungeon and temple surveyed. Both apply the per-channel tone curve 1 - 2^(-k x) to the scene's 16-bit value times an
+  exposure; the dungeons' also applies a light falloff from the screen's centre before it, a slight black offset and a
+  4x4 noise after its encode. The exposures seen: 1.3 (overworld), 1.15 and 3.37 (dungeons).
+- **The 8-bit picture is almost never clipped**: 0.07-0.75 % of the pixels at 250 or above in any channel, the HUD's
+  white text included. The composite's colour matrix leaves white at about 0.8-0.87, so the game *compresses* its
+  highlights (the tone curve) rather than clipping them: the 16-bit data holds the detail the 8-bit picture lost.
+- **The tone curve's input, x** (in the curve's natural units: t = 1 - e^(-x)), its largest channel, per area: the
+  castle front and fields -- 99 % of the pixels under 1.0-1.4, the brightest 4.4-5.7 (glints on water, the sun on the
+  moat), 0.3 % over 2; the castle's interior -- 0.1 % over 2; the dark dungeons (temple 1, temple 6, the tower) --
+  nothing over 2 (their lamps are small and the falloff darkens the edges); **the Flame Temple** -- 3-10 % over 2, up
+  to 9-12 (lava, the fire pillar); the Aqua Temple's second room -- 4 % over 2, up to 6.6; the Flame Temple's guardian
+  -- 0.4 % over 2, its fireballs up to 12.4.
+
+### 3.2 How [C]
+
+**Not the M13 plan's (c)** (an FP16 display buffer, the HUD's pipelines made again in FP16): that is 72 or more game
+pipelines more to prepare, a change of the preparation's profiles and manifest, and a second path for every HUD draw.
+H2 leaves the game's frame, its composite and its 8-bit picture exactly as they are and adds three steps of its own
+(port/native/render/ppfx_render.cpp, ps3recomp patch 0187):
+
+1. **The capture, right after the final composite** (the post-effects draw into the frame's 8-bit target that samples a
+   16-bit float one). The composite is drawn once more -- the same vertices, constants and textures -- by a variant of
+   its own program, made on the player's machine from the translated program and stopped at its tone curve
+   (hl_transform: the line saturating 1 - e into a register whose red, green and blue each came from an exp2, the
+   constant there 1.0; exactly one such line, or no highlights for that composite). The variant returns the scene's
+   luminance in the curve's own units -- Rec. 709's weights of -ln(2^(-x)) of the three channels -- into a 16-bit
+   float image: **each variant's own exposure, falloff and slopes**, whatever they are, and nothing of the game's
+   program in our source. The composite's 8-bit picture is copied beside it (the snapshot).
+   - *Luminance, not the largest channel:* with the largest channel, a lava-lit red room (its red channel compressed,
+     its light moderate) was brightened by 10-20 % over 9-12 % of the frame, its atmosphere changed; with luminance it
+     is untouched (0.2 % of its pixels, its mean light unchanged) while fire, glints and the sun keep theirs.
+2. **The gain, at the present** (the HUD drawn by then), one pass of ours at the frame's size: below **the knee, x =
+   1.5**, the gain is exactly 1 (t(1.5) = 0.78: the castle front's brightest diffuse surfaces lie under it); above, the
+   game's own curve given headroom P -- P(1 - e^(-x/P)), blended in smoothly (smoothstep) between x 1.5 and 4 -- over
+   the game's 1 - e^(-x): **one factor for the pixel's three channels**, so the game's colours, its colour matrix, its
+   per-variant encode and its noise stay as they are; P = 1 is exactly H1. Only where the finished picture is still the
+   composite's (nothing drawn over it since), or that picture uniformly darkened (a fade, a dark translucent panel:
+   the highlights dimmed with it); elsewhere -- the HUD, text, icons, menus, the dialogue boxes -- 1.
+3. **The encode** (ps3recomp 0187): the runtime multiplies the frame's picture, decoded to linear light, by the gain
+   (the map at the frame's source size, sampled as the frame was scaled), inside the frame's place only and never under
+   the host's own overlays (the in-game menu, the frame-rate readout, the save screens, messages); then BT.2020 and PQ
+   (HDR10) or scRGB as in H1. The metadata's content light level is the paper white times the highest gain.
+
+**The setting:** Display > **HDR highlights** -- Off (as SDR: exactly H1's output), Low, Medium (the default), High;
+the highest gain P 1.6, 2.2, 3.0 (never above the display's reported peak over the paper white); live in the launcher
+and the in-game menu. **HDR off, or Off:** none of the above is made or run -- the frame, the composite, the present and
+the SDR swapchain as before 0187; the encode as H1's. Our pipelines: the gain pass (one), and one variant a composite
+program, made on a thread of their own at first need -- until one is ready its frames show no highlights (never a
+stall; no game pipeline is built).
+
+**Development:** DOTHEROES_HDR_CENSUS=<file> (each composite program's units and constants), DOTHEROES_HDR_HIGHLIGHTS
+(off, low, medium, high: the setting), DOTHEROES_HDR_HIGHLIGHTS_TEST=flat (the highest gain wherever it may apply: the
+mask test), DOTHEROES_HDR_HIGHLIGHTS_REPEAT=<n> (timing); the HDR test's captures on a trigger
+(PS3RECOMP_VK_HDR_TEST=<mode>:<path>:0, `touch hdrtest.trigger`).
+
+### 3.3 Checks [M] (2026-12-03, Windows, RTX 3070, development builds of beta7-hdr, v1.00 unless said)
+
+- **Colour and gain, offscreen** (tests/hdr_encode_check.py on 20 captures of tests/scripts/hdr_scenes.drive, scRGB,
+  paper white 240 nits, Medium): **PASS** -- every pixel the SDR light times one factor (largest delta E ITP 0.36
+  against the SDR light so scaled: the game's colours kept), the factors 1.00-2.14 (Medium's highest 2.2), nothing
+  above the paper white times it; the captures without highlights (dark dungeons, the Aqua pool) equal H1 (delta E ITP
+  0.07). The Flame Wand's cast in the dark dungeon met a dialogue box (the drive pages through it now).
+- **Where the gain may apply** (tests/hdr_mask_check.py, DOTHEROES_HDR_HIGHLIGHTS_TEST=flat; the castle front, the
+  game's menu open, its map open, an area change): **PASS** -- all or nothing (0.00 % between); the HUD's text, icons,
+  outlines and minimap excluded (4.7 % of the plain scene), the menu's text, icons and outlines too; dark translucent
+  panels (the HUD's boxes, the menu's panels) keep the gain, the highlights dimmed with what is under them.
+- **The scenes at Medium** (tests/hdr_compare.py; paper white 240 nits; H1's brightest is the paper white, its white
+  text):
+
+  | Scene | H2 brightest | brightened | above the paper white | mean light, H1 -> H2 |
+  |---|---|---|---|---|
+  | castle front | 369 nits | 0.33 % | 0.06 % | 58.4 -> 58.5 |
+  | the Flame Wand's fireball, castle front | 374 nits | 1.0 % | 0.27 % | 60.2 -> 60.7 |
+  | Field 5 (water) | 391 nits | 0.53 % | 0.31 % | 45.6 -> 46.0 |
+  | castle interior | 316 nits | 0.10 % | 0.02 % | 60.6 -> 60.6 |
+  | temple 1, a lamp-lit room; temple 1's second map | -- | 0 % | 0 % | unchanged |
+  | **Flame Temple entrance (issue #20's fire pillar)** | 413 nits | 2.2 % | 1.3 % | 10.0 -> 12.3 |
+  | Flame Temple, two lava rooms | 240 nits | 0.2 % | 0 % | unchanged |
+  | Aqua Temple pool / second room | 240 / 240 nits | 0 / 0.19 % | 0 / 0 % | unchanged |
+  | the Flame Temple's guardian (fireballs) | 363-390 nits | 0.09-0.27 % | 0.06-0.18 % | +1-3 % |
+  | the last enemy | 240-269 nits | 0.8-1.1 % | 0 % | +0.5 % or less |
+
+  **Issue #20:** the fire pillar itself is the brightest thing in the game at Medium (1.7x the paper white, 2.2 % of
+  the frame); its glare and the halo around it are not brightened (they are the composite's glare term, outside the
+  tone input), and the lava rooms -- 9-12 % of their frames brightened with the largest channel -- are untouched with
+  luminance.
+- **GPU cost** (RTX 3070; offscreen, so the GPU idles at low clocks and each pass's own timestamps include latency):
+  the capture and gain passes recorded 21 times a frame against once (DOTHEROES_HDR_HIGHLIGHTS_REPEAT), the difference
+  over 20 -- by their own timestamps / by the busy frame's total:
+
+  | Rendering | castle front | Flame Temple entrance |
+  |---|---|---|
+  | 1920x1080 | 0.16 ms / no change measurable | 0.13 / 0.09 ms |
+  | 2560x1440 | 0.16 ms / no change measurable | 0.14 ms / no change measurable |
+  | 3840x2160 | 0.30 / 0.16 ms | 0.29 / 0.19 ms |
+
+  The encode with a gain map costs what H1's does (its full-clock readings 0.040, 0.068, 0.146 ms at 1080p, 1440p, 4K
+  output, with and without a map). With HDR off, or the highlights Off, nothing runs.
+
+### 3.4 Still to do
+
+- On screen, Windows' HDR on: HDR10 switched live with the highlights stepped (tests/hdr_live_check.py), the same in
+  scRGB (--scrgb), the window across the HDR and SDR displays (tests/hdr_display_move_check.py).
+- SDR unchanged: the seven RPCS3 reference scenes and the unit tests on the H2 build; the 166-map sweep with the
+  highlights on, both versions (the transform met in every map's composite, nothing built in play).
+- The owner's review of the comparisons and the cost; on the Linux side, W-REQ-60 (SDR unchanged, the highlights path
+  on Mesa, the iGPU's cost).
