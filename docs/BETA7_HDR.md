@@ -74,20 +74,59 @@ From DXGI (`IDXGIOutput6::GetDesc1`) and DisplayConfig (advanced colour, SDR whi
 - **Linux:** the Linux instance's capability matrix (KDE Plasma on Wayland, Mesa, the Vega 8's SDR panel) is its part
   (docs/M13_PLAN.md 2.3).
 
-## 2. H1: HDR output, SDR-matched (in progress)
+## 2. H1: HDR output, SDR-matched (implemented; the owner's on-screen check to come)
 
 **What H1 is:** a real HDR10 (PQ, BT.2020) or scRGB signal, encoded by us. The game's finished picture is decoded from
 its gamma 2.2 to linear light, placed at a calibrated paper white, converted from BT.709 to BT.2020 and PQ-encoded
-(HDR10) or divided by 80 nits (scRGB), with HDR metadata; HDR is offered only when Windows says HDR is on for the
+(HDR10) or divided by 80 nits (scRGB), with HDR metadata; HDR is used only when Windows says HDR is on for the
 window's display. No naive copy of 8-bit values into an HDR swapchain (that shows the picture dim or washed out).
-Brightness above paper white is H2's.
+Brightness above the paper white is H2's.
 
-**Where:** the runtime's window present (ps3recomp's Vulkan backend, a new patch). Today it blits the 8-bit frame and
-composes our overlays into an sRGB swapchain. In HDR mode the frame and the overlays are composed into an 8-bit image
-first, exactly as today, and one encode pass of our own writes the HDR swapchain from it. With HDR off the present
-path is unchanged.
+### 2.1 How [C]
 
-**Acceptance** (docs/M13_PLAN.md section 7, M13.2): the offscreen decode of the HDR output equals the SDR frame within
-one 8-bit step; HDR10 and scRGB agree; switching HDR on or off never builds a game pipeline; at most 0.2 ms on the RTX
-3070 at 4K; with HDR off the frame is unchanged; the owner's on-screen check on the HDR display (matching SDR, no
-washed-out shadows).
+- **The runtime's window present** (ps3recomp patch 0182). Asked for HDR, the next swapchain takes an HDR10 pair the
+  surface offers as a colour attachment (A2B10G10R10 in ST 2084), else scRGB (RGBA16F, extended linear sRGB), else stays
+  SDR. The game's frame and our overlays (the menu, the frame-rate readout, the save screens, messages) are composed
+  into an 8-bit image exactly as an SDR swapchain image gets them; one encode pass of ours (a full-screen triangle,
+  `rsx_vk_hdr_encode.frag`, embedded SPIR-V) writes the swapchain from it. `VK_EXT_hdr_metadata` where the device has
+  it: BT.709 primaries (the picture's), the display's range, content light levels at the paper white. **With HDR off
+  none of it is made**: the swapchain, its usage and the present are as before.
+- **Where HDR is on** (patch 0183). Windows: DXGI (`IDXGIOutput6::GetDesc1`, dxgi.dll loaded when asked) for the
+  display the window is mostly on -- its colour space G2084/P2020 means Windows' HDR is on -- and DisplayConfig's SDR
+  white level. HDR "On" with Windows' HDR off for that display gives SDR (said once in the log). While "On", the
+  system is asked again every 2 s and after the window moves or changes display: Windows' HDR switched, or the window
+  dragged to another display, is followed. Elsewhere the surface's list decides (Linux's paths are the Linux
+  instance's part).
+- **The paper white:** "Match Windows" (the default) takes Windows' "SDR content brightness" for that display, so the
+  game matches the desktop; or a chosen value, 100-400 nits. Live.
+- **The settings** (Display): **HDR** Off (default) / On (when Windows HDR is on), and **HDR brightness** Match
+  Windows / 100 / 150 / 203 / 250 / 300 / 400 nits -- in the launcher and the in-game menu, both live in play.
+- **Development:** `PS3RECOMP_VK_HDR=on|hdr10|scrgb|off` and `PS3RECOMP_VK_HDR_PAPER` override; `PS3RECOMP_VK_HDR_TEST`
+  encodes every nth frame offscreen with the same pass and writes it beside its 8-bit picture (the check below).
+
+### 2.2 Checks so far [M] (2026-12-03, Windows, RTX 3070, a development build of beta7-hdr, v1.00)
+
+- **The encode, offscreen** (tests/hdr_encode_check.py on 109 frames -- the title movie, the title screen, the
+  overworld with its HUD, the game's menu -- 54 in HDR10 and 55 in scRGB, paper white 203 nits). For each pixel the
+  light an SDR display at the paper white shows for the 8-bit value is compared with the light the encoded value
+  stands for, by ITU-R BT.2124's colour difference (delta E ITP; 1 = just noticeable):
+  - **scRGB: largest delta E ITP 0.068** -- equal to SDR-match;
+  - **HDR10: largest 0.936, every code value within one of the published formulas'** (BT.2087, ST 2084) -- the
+    format's own 10-bit steps, which PQ puts just under one just-noticeable difference;
+  - **nothing above the paper white** (brightest 203 nits);
+  - the 8-bit round trip is reported as information only: gamma 2.2's slope is infinite at zero, so a channel meant
+    to be 0 beside a saturated one (pure red's green, a fraction of a nit after HDR10's 10-bit step and the BT.2020
+    matrix) reads as several 8-bit steps though no one can see it -- the ideal code values do the same.
+- **The window's path, on screen** (three short windowed runs with the Khronos validation layer, logs only, the owner
+  away): forced HDR10 gives an A2B10G10R10 / ST 2084 swapchain, forced scRGB an RGBA16F / extended-linear one, and
+  HDR "On" with Windows' HDR off stays SDR with its log line. The validation layer reports nothing from the HDR path
+  (the same warnings in all three runs, SDR included, from the game's translated programs).
+- **Still to do for H1:** the encode pass's cost at 4K (the target: at most 0.2 ms on the RTX 3070); the RPCS3
+  reference scenes and the settings/nav tests with HDR off (SDR unchanged); **the owner's on-screen check with
+  Windows' HDR switched on** for the main display: the game against the SDR second display, the shadows not washed
+  out, the brightness setting.
+
+**Acceptance** (docs/M13_PLAN.md section 7, M13.2, with the measure refined): the offscreen decode of the HDR output
+equals SDR-match (delta E ITP under 1, every HDR10 code within one); HDR10 and scRGB agree; switching HDR on or off
+never builds a game pipeline (the encode's are our own two); at most 0.2 ms on the RTX 3070 at 4K; with HDR off the
+frame is unchanged; the owner's on-screen check on the HDR display.
