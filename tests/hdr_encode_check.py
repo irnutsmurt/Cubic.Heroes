@@ -12,7 +12,10 @@ half floats times 80 nits, BT.709):
     within one code (the GPU's float arithmetic and rounding);
   - nothing brighter than the paper white (H1).
 PASS when the largest delta E ITP is under 1, every HDR10 code is within one, and the brightest pixel is at most the
-paper white. Reported as well: the 8-bit round trip (decoded and encoded again with 1/2.2). It is information only:
+paper white. H2 (a file of version 2 whose highest gain is above 0: the renderer handed the highlights' gain over): each
+pixel must be the SDR light times one factor (its colour unchanged: delta E ITP under 1 against the SDR light scaled by
+the pixel's luminance ratio), the factor between 1 and the highest gain, nothing brighter than the paper white times
+the highest gain; HDR10's codes are checked where the factor is 1. Reported: the share of pixels brightened. Reported as well: the 8-bit round trip (decoded and encoded again with 1/2.2). It is information only:
 gamma 2.2's slope is infinite at zero, so a channel meant to be 0 beside a saturated one (pure red's green, a fraction
 of a nit after HDR10's 10-bit step and the BT.2020 matrix) reads as several 8-bit steps though no one could see it.
 Standard library only. Exit 0 PASS, 1 FAIL, 2 no file or a bad one."""
@@ -90,11 +93,16 @@ def check(path):
         return 2, f"{path}: not an HDR test file"
     ver, mode, w, h, paper_bits = struct.unpack_from("<5I", b, 4)
     paper = struct.unpack("<f", struct.pack("<I", paper_bits))[0]
+    head = 24
+    gpeak = 0.0
+    if ver >= 2:
+        gpeak = struct.unpack_from("<f", b, 24)[0]
+        head = 28
     if mode not in (1, 2):
         return 2, f"{path}: unknown mode {mode}"
     n = w * h
-    sdr = b[24:24 + n * 4]
-    off = 24 + n * 4
+    sdr = b[head:head + n * 4]
+    off = head + n * 4
     dec = [(v / 255) ** 2.2 for v in range(256)]
     lut = [pq_eotf(c / 1023) for c in range(1024)] if mode == 1 else None
     if mode == 1:
@@ -106,6 +114,8 @@ def check(path):
     halves = {}
     seen = {}
     de_max, code_worst, code_off, peak, rt_worst, rt_over, rt_px = 0.0, 0, 0, 0.0, 0.0, 0, 0
+    g_lo, g_hi, g_px = 1.0, 1.0, 0
+    YW = (0.2627, 0.6780, 0.0593)   # BT.2020 luminance
     inv = 1 / 2.2
     for k in range(n):
         o = k * 4
@@ -132,11 +142,22 @@ def check(path):
                     f.append(v * 80)
                 got = mul(TO2020, tuple(f))
                 cw = 0
+            g = 1.0
+            if gpeak > 0.0:   # H2: the pixel's gain, from its luminance; its colour against the SDR light scaled by it
+                ye = YW[0] * expect[0] + YW[1] * expect[1] + YW[2] * expect[2]
+                yg = YW[0] * got[0] + YW[1] * got[1] + YW[2] * got[2]
+                g = yg / ye if ye > 0.5 else 1.0
+                if abs(g - 1.0) > 0.005:
+                    expect = tuple(x * g for x in expect)
+                    cw = 0   # the codes: checked where nothing is brightened
             de = delta_e_itp(expect, got)
             back = [(min(max(x / paper, 0.0), 1.0) ** inv) * 255 for x in mul(FROM2020, got)]
             rt = [abs(back[c] - s3[c]) for c in range(3)]
-            r = seen[key] = (de, cw, max(got), max(rt), sum(1 for x in rt if x > 1.0))
-        de, cw, pk, rtw, rto = r
+            r = seen[key] = (de, cw, max(got), max(rt), sum(1 for x in rt if x > 1.0), g)
+        de, cw, pk, rtw, rto, g = r
+        if g < g_lo: g_lo = g
+        if g > g_hi: g_hi = g
+        if g > 1.01: g_px += 1
         if de > de_max: de_max = de
         if cw > code_worst: code_worst = cw
         if cw > 1: code_off += 1
@@ -145,12 +166,16 @@ def check(path):
         if rto:
             rt_over += rto
             rt_px += 1
-    ok_de, ok_code, ok_peak = de_max < 1.0, code_off == 0, peak <= paper * 1.01
-    ok = ok_de and ok_code and ok_peak
+    top = paper * (gpeak if gpeak > 1.0 else 1.0)
+    ok_de, ok_code, ok_peak = de_max < 1.0, code_off == 0, peak <= top * 1.01
+    ok_gain = g_lo >= 0.99 and g_hi <= (gpeak if gpeak > 1.0 else 1.0) * 1.01
+    ok = ok_de and ok_code and ok_peak and ok_gain
     codes = f"; codes against the formulas: worst {code_worst} off, {code_off} pixel(s) more than one off" if mode == 1 else ""
     return (0 if ok else 1), (
         f"{path}: {'HDR10' if mode == 1 else 'scRGB'} {w}x{h}, paper white {paper:.0f} nits: largest delta E ITP "
-        f"{de_max:.3f}{codes}; brightest {peak:.1f} nits{'' if ok_peak else ' (above the paper white)'}; 8-bit round trip "
+        f"{de_max:.3f}{codes}; brightest {peak:.1f} nits{'' if ok_peak else ' (above the allowed)'}"
+        f"{f'; highlights: highest gain {gpeak:.2f}, gains {g_lo:.3f}-{g_hi:.3f}, {g_px * 100.0 / n:.2f}% brightened' if gpeak > 0 else ''}"
+        f"{'' if ok_gain else ' (a gain out of range)'}; 8-bit round trip "
         f"(information) worst {rt_worst:.2f}, {rt_px} pixel(s) over a step -- {'PASS' if ok else 'FAIL'}")
 
 

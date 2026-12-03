@@ -1,8 +1,10 @@
 # HDR and its brightness switched live in the in-game menu (beta.7 H1): tests/hdr_live_check.py runs it on an installed
 # game, windowed on a display with Windows' HDR on (on screen: the owner's approval in force). The castle front from a
 # fixed save, HDR "Off" at the start; the menu, as a controller drives it (Display & Graphics, down to HDR -- the ninth
-# row, after Ambient occlusion -- and HDR brightness, the tenth): HDR on; the brightness right six times (400 nits), then
-# left six times (Match Windows); HDR off; on again; off again (the setting as it was).
+# row, after Ambient occlusion -- HDR brightness, the tenth, and HDR highlights, the eleventh): HDR on; the brightness
+# right six times (400 nits), then left six times (Match Windows); the highlights (Medium at the start) left twice (Low,
+# Off), right three times (Low, Medium, High), left once (Medium); HDR off; on again; off again (the settings as they
+# were).
 #! saves build/checkpoints/castle-front
 #! env DOTHEROES_DEV_STATE=1 DOTHEROES_OVERLAY_TEST=1 PS3_VERBOSE=0 SHOT_EVERY=0
 #! secs 300
@@ -23,6 +25,9 @@ write overlay.input open wait wait down wait a wait wait down down down down dow
 sleep 4
 write overlay.input open wait wait down wait a wait wait down down down down down down down down down wait left wait left wait left wait left wait left wait left wait wait b wait b
 sleep 4
+# the highlights: Low, Off, Low, Medium, High, Medium -- a step every 2 s or so
+write overlay.input open wait wait down wait a wait wait down down down down down down down down down down wait left wait wait wait wait left wait wait wait wait right wait wait wait wait right wait wait wait wait right wait wait wait wait left wait wait b wait b
+sleep 6
 # HDR off, on, off
 write overlay.input open wait wait down wait a wait wait down down down down down down down down wait left wait wait b wait b
 sleep 5
