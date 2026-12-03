@@ -5,7 +5,10 @@ the game's own end), config/window.json read; started again: the window where it
 question first (M10.2); a second close at the question ends the game, as a player's second click does. On screen -- run only
 with the owner's approval in force (tests/desktop_guard.py allow MINUTES "WHAT"); Windows only.
 
-    tests/window_place_check.py --install DIR [--x 180 --y 140 --w 1100 --h 640]
+    tests/window_place_check.py --install DIR [--x 180 --y 140 --w 1100 --h 640] [--move-only] [--env K=V ...]
+
+--move-only moves the window without resizing it (beta.7 H1, ps3recomp 0185): a resize records the place as well, so
+only a move alone shows whether a move is recorded. --env sets a setting for both starts (e.g. DOTHEROES_HDR=on).
 
 The installation's own config/window.json is kept aside and put back afterwards.
 """
@@ -50,12 +53,15 @@ def rect(h):
     return r.left, r.top, r.right - r.left, r.bottom - r.top
 
 
-def start(exe, root):
+def start(exe, root, extra=()):
     env = dict(os.environ)
     for k in list(env):
         if k.startswith(("DOTHEROES_", "PS3_", "PS3RECOMP_", "DIAG_")):
             del env[k]
     env["DOTHEROES_DISPLAY_MODE"] = "windowed"
+    for kv in extra:
+        k, _, v = kv.partition("=")
+        env[k] = v
     return subprocess.Popen([exe], cwd=root, env=env)
 
 
@@ -89,6 +95,8 @@ def main():
     ap.add_argument("--y", type=int, default=140)
     ap.add_argument("--w", type=int, default=1100)
     ap.add_argument("--h", type=int, default=640)
+    ap.add_argument("--move-only", action="store_true", help="move without resizing")
+    ap.add_argument("--env", action="append", default=[], help="K=V for both starts")
     a = ap.parse_args()
     if not desktop_guard.onscreen_allowed():
         sys.exit("on-screen runs are not approved (tests/desktop_guard.py allow MINUTES \"WHAT\")")
@@ -103,15 +111,21 @@ def main():
     reports0 = set(os.listdir(crash)) if os.path.isdir(crash) else set()
     bad = []
     try:
-        p = start(exe, root)
+        p = start(exe, root, a.env)
         h = wait_window(p)
         if not h:
             sys.exit("the game's window never appeared")
         time.sleep(8)   # past the logos' start
         u.ShowWindow(h, 9)   # SW_RESTORE
-        u.SetWindowPos(h, 0, a.x, a.y, a.w, a.h, 0x0004)   # SWP_NOZORDER
+        before = rect(h)
+        print("started at", before)
+        u.SetWindowPos(h, 0, a.x, a.y, a.w, a.h, 0x0004 | (0x0001 if a.move_only else 0))   # SWP_NOZORDER (| NOSIZE)
         time.sleep(2)
         moved = rect(h)
+        if a.move_only and moved[2:] != before[2:]:
+            bad.append(f"the move changed the size: {before} -> {moved}")
+        if abs(moved[0] - before[0]) < 20 and abs(moved[1] - before[1]) < 20:
+            bad.append(f"the window was not moved (started at {before}, asked for {a.x},{a.y})")
         print("moved to", moved)
         try:
             code = close_game(p, h)
@@ -126,7 +140,7 @@ def main():
         print("window.json", saved)
         if not saved:
             bad.append("config/window.json not written")
-        p = start(exe, root)
+        p = start(exe, root, a.env)
         h = wait_window(p)
         if not h:
             bad.append("the second start's window never appeared")
