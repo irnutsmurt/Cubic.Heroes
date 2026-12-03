@@ -145,9 +145,36 @@ Brightness above the paper white is H2's.
   found and fixed: 0183 placed its window-move check (the HDR display recheck) in the window-event chain ahead of the
   windowed-mode branch, so a move no longer recorded the window's place kept for the next session, with HDR on or off;
   **patch 0185** makes it a statement of its own, the chain as before 0182 (the series applies in full, 185 patches).
-- **Still to do for H1:** the RPCS3 reference scenes and the settings/nav tests with HDR off (SDR unchanged); **the
-  owner's on-screen check with Windows' HDR switched on** for the main display: the game against the SDR second
-  display, the shadows not washed out, the brightness setting.
+  **Patch 0186** logs the HDR output's paper white at each change, so a live brightness change can be checked from
+  the log.
+- **The automated checks** (2026-12-03 19:20-20:26Z, Windows, a test installation of beta7-hdr with the series through
+  0186, both game versions installed) [M]:
+  - *SDR unchanged, the main display as for the baselines* (Windows' HDR off: G22/P709, 8 bits, 144 Hz): the unit
+    tests (655, 32 skipped); the in-game Display page's live settings on v1.01 and v1.00 (shadows and ambient
+    occlusion, texture filtering, depth of field's strength, depth of field at 1080p/1440p/4K) -- 8 of 8; the launcher's
+    depth-of-field setting (41 of 41) and page navigation (5 of 5); **the seven RPCS3 reference scenes, windowed**
+    (an SDR swapchain in format 44, as before HDR) -- all within the accepted figures; the window's place across a
+    restart, moved and resized, and **moved only** (the case 0185 fixes) -- both pass.
+  - *HDR, Windows' HDR back on* (G2084/P2020, 10 bits, SDR white 240 nits, as the owner had it): the window's place,
+    moved only, with HDR "On" (an HDR10 swapchain, paper white 240 from Windows) -- pass; **switching live**
+    (tests/hdr_live_check.py): the swapchains SDR, HDR10, SDR, HDR10, SDR as the menu switched, SDR in format 44 and
+    HDR10 in format 64 (10-bit); the paper white 240 (Match Windows), each brightness step taken at once up to 400 and
+    back to 240, 240 again when HDR came back on; no game pipeline built in play; no crash or hang; the menu saved its
+    last values -- pass.
+  - *The launcher's stepping test* failed its "presses gathered into fewer writes" condition once (9 writes for 9
+    presses, all in order, none failed), at 19:46-19:50Z while the screens were asleep (below): the launcher's presses
+    came slower than the worker's answers, so there was nothing to gather. Run again with the screens on, alternately on
+    this installation and on beta7's (7ee7d5b's launcher, without HDR's two rows), twice each: **all four pass**, each
+    6 writes for 9 presses -- as in beta7's own qualification.
+  - *Not run, and why:* the map sweep, the frame-rate and boss timing checks (no game code, timing or offscreen
+    rendering changed by 0182-0186: the HDR code runs only in the window's present).
+  - *A lesson for on-screen batches:* with the owner away the screens had gone to sleep (Windows' display timeout);
+    a windowed game with VSync then presented at about 4 fps with the GPU idle -- the same with a build without the HDR
+    code -- and one reference scene (the corridor's reflection) failed on it. With the screens on, all passed. Windowed
+    runs now hold a display request (and check the frame times) for their duration.
+- **Still to do for H1:** **the owner's on-screen check with Windows' HDR switched on** for the main display: the game
+  against the SDR second display, the shadows not washed out, the brightness setting. A cosmetic log wording: the
+  display capability report (patch 0180, before H1) still says "HDR output not used" just before HDR output starts.
 
 **Acceptance** (docs/M13_PLAN.md section 7, M13.2, with the measure refined): the offscreen decode of the HDR output
 equals SDR-match (delta E ITP under 1, every HDR10 code within one); HDR10 and scRGB agree; switching HDR on or off
