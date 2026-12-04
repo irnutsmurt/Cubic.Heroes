@@ -181,7 +181,7 @@ equals SDR-match (delta E ITP under 1, every HDR10 code within one); HDR10 and s
 never builds a game pipeline (the encode's are our own two); at most 0.2 ms on the RTX 3070 at 4K; with HDR off the
 frame is unchanged; the owner's on-screen check on the HDR display.
 
-## 3. H2: HDR highlights (implemented; for the owner's review)
+## 3. H2: HDR highlights (accepted by the owner, 2026-12-04)
 
 The owner's order (2026-12-03, after accepting H1): highlights above the paper white from the game's own 16-bit float
 data -- sunlight, fire, magic, reflections and bloom where the rendering supports them -- never by brightening the
@@ -340,7 +340,17 @@ settings the 99th percentile goes from 166 to 175 nits (1.8 % of the band bright
 owner's settings from 188 to 336 nits (5.0 % brightened, the brightest 396). RPCS3's own window showed the scene far
 brighter than its display buffer (48 % of the band at 200 or more): a picture of RPCS3's window is not a reference.
 
-### 3.4 Still to do
+### 3.5 Accepted, and what is left
 
-- The owner's review of the comparisons and the cost (Medium the default, the owner's word); on the Linux side,
-  W-REQ-60 (SDR unchanged, the highlights path on Mesa, the iGPU's cost).
+**The owner's review** (2026-12-03/04): played on their HDR display -- "subtle but awesome where noticeable"; the
+default strength stays **Medium** (High is not to be the default); after the water's glints were shown to be the
+original's (3.4), **H2 accepted** ("Finalize H2"). It stays on the beta7-hdr branch: nothing merged into main, nothing
+published, until the owner says so.
+
+**Left:**
+- The Linux instance's check (W-REQ-60): SDR unchanged on its machine, the highlights path on Mesa (RADV), the cost on
+  its integrated GPU, what its KDE Wayland session offers -- the Linux side of HDR (the capability matrix, Wayland,
+  gamescope) is its part, when scheduled.
+- Cosmetic, unchanged since H1: the display capability report (patch 0180) says "HDR output not used" just before HDR
+  output starts.
+- The follow-up the owner set apart: automatic Windows HDR switching and restoring.
