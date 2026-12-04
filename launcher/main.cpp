@@ -36,6 +36,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+#if defined(__linux__)
+#include <dlfcn.h>
+// SDL_syswm.h's X11 member needs Xlib's headers, which the launcher's build does not have: without it, the union's
+// first word is still the X11 member's Display pointer (issue #22's guard reads it from there)
+#undef SDL_VIDEO_DRIVER_X11
+#include <SDL_syswm.h>
+#endif
 
 #include "json.h"
 #include "worker_client.h"
@@ -6814,6 +6821,68 @@ static int unfinished_launcher_update(const cli::Args& a, int argc, char** argv)
     return cli::kBusy;
 }
 
+#if defined(__linux__)
+// Issue #22: on X11, SDL's OpenGL renderer loads GLX and first makes a context to read GLX's extensions
+// (SDL 2.32's X11_GL_InitExtensions) without an X error handler of its own. Where the X server refuses that request
+// (BadValue on X_GLXCreateContext: indirect GLX, which XWayland and Xvfb refuse, or a driver that rejects it), Xlib's
+// default handler prints the error and exits the process with code 1 before the software renderer is tried. While
+// the accelerated renderer is being made, this guard takes the GLX requests' errors (the attempt then fails and the
+// software renderer follows); every other error goes to the handler before it, as before. Main thread only, before
+// any other thread of the launcher talks to X; synced before and after, so earlier errors reach the handler before it
+// and the attempt's own errors arrive under it; the handler before it restored at the end.
+namespace glx_guard {
+struct ErrorEvent { int type; void* display; unsigned long resourceid; unsigned long serial;   // Xlib's XErrorEvent
+                    unsigned char error_code, request_code, minor_code; };
+using Handler = int (*)(void*, ErrorEvent*);
+Handler g_before = nullptr;
+int g_glx_major = 0, g_taken = 0;
+
+int on_error(void* display, ErrorEvent* e)
+{
+    if (e->request_code == g_glx_major) {
+        if (g_taken++ < 4)
+            fprintf(stderr, "launcher: the X server refused a GLX request (error %d, request %d.%d): the accelerated "
+                            "renderer is not used\n", e->error_code, e->request_code, e->minor_code);
+        return 0;
+    }
+    return g_before ? g_before(display, e) : 0;
+}
+
+struct Scope {
+    void* display = nullptr;
+    Handler (*set_handler)(Handler) = nullptr;
+    int (*sync)(void*, int) = nullptr;
+    bool on = false;
+    explicit Scope(SDL_Window* win)
+    {
+        const char* driver = SDL_GetCurrentVideoDriver();
+        if (!driver || strcmp(driver, "x11") != 0) return;   // Wayland and the others: no GLX
+        SDL_SysWMinfo wi;
+        SDL_VERSION(&wi.version);
+        if (!SDL_GetWindowWMInfo(win, &wi) || wi.subsystem != SDL_SYSWM_X11) return;
+        memcpy(&display, &wi.info, sizeof display);   // info.x11.display
+        void* x11 = dlopen("libX11.so.6", RTLD_LAZY | RTLD_NOLOAD);   // SDL's own copy, already loaded
+        if (!display || !x11) return;
+        set_handler = (Handler (*)(Handler))dlsym(x11, "XSetErrorHandler");
+        sync = (int (*)(void*, int))dlsym(x11, "XSync");
+        auto query = (int (*)(void*, const char*, int*, int*, int*))dlsym(x11, "XQueryExtension");
+        int first_event = 0, first_error = 0;
+        if (!set_handler || !sync || !query || !query(display, "GLX", &g_glx_major, &first_event, &first_error)) return;
+        sync(display, 0);
+        g_taken = 0;
+        g_before = set_handler(on_error);
+        on = true;
+    }
+    ~Scope()
+    {
+        if (!on) return;
+        sync(display, 0);
+        set_handler(g_before);
+    }
+};
+}   // namespace glx_guard
+#endif
+
 int main(int argc, char** argv)
 {
     g_exe_dir = exe_dir_of(argv[0]);
@@ -6887,9 +6956,25 @@ int main(int argc, char** argv)
     if (!win) return 1;
     g_window = win;
     SDL_SetWindowMinimumSize(win, 960, 600);
-    SDL_Renderer* ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_ACCELERATED);
-    if (!ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);   // no GPU acceleration: still a launcher
+    SDL_Renderer* ren = nullptr;
+    {
+#if defined(__linux__)
+        glx_guard::Scope guard(win);   // issue #22: a refused GLX request makes the attempt fail, not the launcher exit
+#endif
+        ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_ACCELERATED);
+    }
+    if (!ren) {   // no GPU acceleration: still a launcher
+        // the software renderer draws into the window's own framebuffer -- not into a texture of another accelerated
+        // renderer, which SDL would otherwise try first on X11 (OpenGL again: issue #22)
+        SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0");
+        ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+    }
     if (!ren) return 1;
+    {
+        SDL_RendererInfo ri;
+        if (SDL_GetRendererInfo(ren, &ri) == 0)
+            fprintf(stderr, "launcher: renderer %s (video driver %s)\n", ri.name, SDL_GetCurrentVideoDriver());
+    }
     g_ren = ren;   // M12: the character previews' textures
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
