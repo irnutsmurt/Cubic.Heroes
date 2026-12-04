@@ -16,8 +16,8 @@ sleep 8
 press CROSS                 # "Change characters?" NO, when a slow first start missed the first
 state life>0 60
 sleep 5
-# HDR on
-write overlay.input open wait wait down wait a wait wait down down down down down down down down wait right wait wait b wait b
+# HDR on -- the menu's first opening given time to settle (a first run after an installation once lost this press)
+write overlay.input open wait wait wait wait wait wait down wait wait a wait wait wait wait down down down down down down down down wait wait right wait wait b wait b
 sleep 6
 # the brightness to 400 nits, one step at a time, then back to Match Windows
 write overlay.input open wait wait down wait a wait wait down down down down down down down down down wait right wait right wait right wait right wait right wait right wait wait b wait b

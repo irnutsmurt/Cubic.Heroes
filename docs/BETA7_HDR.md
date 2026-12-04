@@ -181,7 +181,7 @@ equals SDR-match (delta E ITP under 1, every HDR10 code within one); HDR10 and s
 never builds a game pipeline (the encode's are our own two); at most 0.2 ms on the RTX 3070 at 4K; with HDR off the
 frame is unchanged; the owner's on-screen check on the HDR display.
 
-## 3. H2: HDR highlights (accepted by the owner, 2026-12-04)
+## 3. H2: HDR highlights (implemented; for the owner's final review)
 
 The owner's order (2026-12-03, after accepting H1): highlights above the paper white from the game's own 16-bit float
 data -- sunlight, fire, magic, reflections and bloom where the rendering supports them -- never by brightening the
@@ -300,9 +300,31 @@ mask test), DOTHEROES_HDR_HIGHLIGHTS_REPEAT=<n> (timing); the HDR test's capture
   the highlights' gain on every frame with a composite. v1.01: its composite program is byte for byte v1.00's (the
   same program in beta.6's and beta.7's v1.01 installations); the development build of v1.01 does not boot in the
   development harness (v1.00's disc files), so v1.01 is covered by the on-screen checks and the installed runs.
+- **v1.01, on the installed game** (the H2 test installation of 57663dc, v1.01 active; tests/scripts/hdr_scenes.drive
+  in installed mode, the composite census; Medium and High): v1.01's composite programs are v1.00's four, byte for byte
+  (the overworld's and the dungeons' three constant sets); **both structures transformed, none left without
+  highlights**, the gain on every frame with a composite; tests/hdr_encode_check.py **PASS at Medium and High** (largest
+  delta E ITP 0.37; gains 1.00-2.17 and 1.00-2.95); the Flame Temple's entrance 412 nits at Medium, its guardian's
+  fireballs 395, the dark dungeons and the Aqua Temple as in H1.
+- **On screen, the final installation** (57663dc, Windows' HDR on, 2026-12-04 01:46-01:52Z): HDR10 switched live with
+  the highlights stepped, scRGB, the window across the HDR and SDR displays -- PASS. The first HDR10 run after the
+  installation lost the menu's first press (its first opening, cold); the same check run again passed whole, and the
+  drive now gives that first visit more time.
 - **SDR unchanged** (the H2 development build, HDR off; offscreen, the display untouched): **the seven RPCS3 reference
   scenes all within the accepted figures**; the unit tests 655 OK (32 skipped). With HDR off the H2 code does nothing:
   the capture and the gain return at once, the runtime's present is H1's (itself SDR's when HDR is out).
+- **On Linux** (the Linux instance, W-REQ-60, 2026-12-04: v1.00, RADV on the Ryzen 5 5500U's Vega 8, Mesa 26.2.7, KDE
+  Plasma 6.8.2 on Wayland; its panel is SDR-only, so HDR output cannot be judged there by eye -- a hardware limit, not
+  a failed test): **SDR unchanged** -- the 20 scenes of hdr_scenes.drive, HDR off, against beta7's own build (static
+  scenes 0.00-0.02 of 255 apart; animated ones no further apart than two runs of one build; nothing of H2 run) --
+  PASS; **the highlights path on Mesa/RADV** (the offscreen HDR test, scRGB, Medium): tests/hdr_encode_check.py PASS on
+  20 of 20 captures in two runs (largest delta E ITP 0.36), every composite transformed, gains up to 2.16 in the Flame
+  Temple; **the Vega 8's cost**, below. Two defects found there, fixed by ps3recomp 0188 (section 3.5): the Linux build
+  (0183's SDL_syswm.h) and HDR on a native Wayland surface of an SDR-only panel. One difference to follow up, not H2's:
+  the castle front, the fields and the castle's interior had no pixel past the knee on RADV where Windows and RPCS3
+  have 0.4-0.5 % (RPCS3's scene target over GDB: brightest x 4.26; Windows 4.28) -- the scene's 16-bit values there are
+  being compared. A "[spu_workload] ... async task dispatch ... DROPPED" line in every Linux run, the baseline's too,
+  predates H2 and is kept apart.
 - **GPU cost** (RTX 3070; offscreen, so the GPU idles at low clocks and each pass's own timestamps include latency):
   the capture and gain passes recorded 21 times a frame against once (DOTHEROES_HDR_HIGHLIGHTS_REPEAT), the difference
   over 20 -- by their own timestamps / by the busy frame's total:
@@ -315,6 +337,12 @@ mask test), DOTHEROES_HDR_HIGHLIGHTS_REPEAT=<n> (timing); the HDR test's capture
 
   The encode with a gain map costs what H1's does (its full-clock readings 0.040, 0.068, 0.146 ms at 1080p, 1440p, 4K
   output, with and without a map). With HDR off, or the highlights Off, nothing runs.
+
+  **The Vega 8** (Linux; the same method, the busy frame's total within 0.01-0.13 ms of it): the castle front 0.505 ms
+  at 1280x720 and 1.07 ms at 1920x1080, the Flame Temple's entrance 0.508 and 1.06 ms -- about 6 % of the castle
+  front's GPU frame at 720p (7.9 ms) and 8 % at 1080p (13.6 ms). On such a machine the Flame entrance at 1080p is
+  already 18.9 ms without it: the highlights Off (or HDR off) cost nothing there. The passes are memory-bound (about
+  22 bytes a pixel: the scene read, the snapshot copy, the gain); Low and High cost what Medium does.
 
 ### 3.4 The water's glints (the owner's question, 2026-12-03) [M]
 
@@ -340,17 +368,51 @@ settings the 99th percentile goes from 166 to 175 nits (1.8 % of the band bright
 owner's settings from 188 to 336 nits (5.0 % brightened, the brightest 396). RPCS3's own window showed the scene far
 brighter than its display buffer (48 % of the band at 200 or more): a picture of RPCS3's window is not a reference.
 
-### 3.5 Accepted, and what is left
+### 3.5 Off Windows: ps3recomp 0188 [C, M]
 
-**The owner's review** (2026-12-03/04): played on their HDR display -- "subtle but awesome where noticeable"; the
-default strength stays **Medium** (High is not to be the default); after the water's glints were shown to be the
-original's (3.4), **H2 accepted** ("Finalize H2"). It stays on the beta7-hdr branch: nothing merged into main, nothing
-published, until the owner says so.
+- **The Linux build:** 0183 included SDL_syswm.h at the top of rsx_vulkan_backend.c; off Windows that header pulls in
+  the X11 and Wayland headers, which the Linux toolchain does not carry, and the build stopped ("X11/Xlib.h not found",
+  the Linux instance). Its only use -- the window's HWND -- is Windows'; 0188 includes it in the Windows block. The
+  backend compiled for x86_64-linux-gnu against build/deps/linux's SDL2 headers fails before 0188 exactly as on Linux
+  and compiles after it; the Linux instance confirms its own build.
+- **HDR "On" off Windows:** Windows says whether HDR is on for the window's display (DXGI). Elsewhere H1 let the
+  surface's format list decide -- but KDE's native Wayland surfaces list HDR10 and scRGB on an SDR-only laptop panel
+  (the Linux instance: an HDR10 swapchain on its SDR panel, KWin mapping it back to SDR). The reliable answer is the
+  compositor's own (Wayland's colour-management protocol: the output's preferred image description); reading it needs
+  a Wayland protocol client of our own, a new build dependency not taken here. 0188 decides conservatively:
+  - inside **gamescope** (GAMESCOPE_WAYLAND_DISPLAY, or XDG_CURRENT_DESKTOP gamescope): HDR on -- its WSI layer offers
+    HDR formats only while its own output is HDR, so the surface's list decides, as before;
+  - else the **display's EDID** (/sys/class/drm, the connected connectors): HDR on only where the display declares
+    SMPTE ST 2084 in its CTA-861 HDR static metadata block (rsx_hdr_edid.h; the runtime's unit test
+    tests/test_rsx_hdr_edid.c on synthetic EDIDs) -- the window's display when SDL's display name names its connector
+    or its EDID's monitor name, every connected display otherwise; that display's desired peak luminance its peak (the
+    highlights' headroom); the paper white 203 nits (no system SDR white level);
+  - **no EDID readable** (another system, a sandbox): SDR.
+  The log says which: "the window's display: HDR on|off (<why>)". **The limitation:** a display that can show HDR but
+  whose HDR the compositor has switched off still gets HDR10 (the compositor maps it to SDR); a sandbox without
+  /sys/class/drm gets SDR. Windows is unchanged.
+- **The setting's wording:** "On (when Windows HDR is on)" on Windows, "On (on an HDR display)" elsewhere.
+- **The capability report** (0180) says what the surface offers ("the display's surface offers HDR10 ...: yes"), no
+  longer "HDR output not used" just before HDR output starts.
 
-**Left:**
-- The Linux instance's check (W-REQ-60): SDR unchanged on its machine, the highlights path on Mesa (RADV), the cost on
-  its integrated GPU, what its KDE Wayland session offers -- the Linux side of HDR (the capability matrix, Wayland,
-  gamescope) is its part, when scheduled.
-- Cosmetic, unchanged since H1: the display capability report (patch 0180) says "HDR output not used" just before HDR
-  output starts.
-- The follow-up the owner set apart: automatic Windows HDR switching and restoring.
+### 3.6 For the owner's review
+
+**Default:** HDR highlights **Medium** (provisional, the owner's word: High is not to be the default).
+
+**Known limitations:**
+- The highlights' strength sets the headroom of the brightest highlights only; the knee is fixed (x 1.5): scenes with
+  little above it (the dark dungeons, the Aqua Temple) look as in H1 at any strength.
+- A HUD element, menu text or a dialogue box over a highlight shows it at SDR brightness there; a dark translucent
+  panel dims the highlight with the rest (by design: the game's own blending decides).
+- The depth of field set to 0 (beta.7's setting) shows the distant water's glints sharp, and the highlights lift them
+  (3.4): the original look is the depth of field at 100.
+- Off Windows, HDR follows the display's EDID, not the compositor's switch (3.5); no HDR display on the Linux test
+  machine, so HDR output on Linux is checked by its encode and logs, not by eye.
+- The cost on an integrated GPU (Vega 8: 0.5 ms at 720p, 1.1 ms at 1080p) -- Off costs nothing.
+- The game's own album photos and the in-game menu's background stay SDR (they read the 8-bit picture).
+- Automatic Windows HDR switching: a separate follow-up (the owner's order).
+
+### 3.7 Status
+
+Implemented and checked on beta7-hdr; **for the owner's final visual review** -- nothing merged into main, nothing
+published. The owner's comments so far: "subtle but awesome where noticeable"; Medium kept as the default.
