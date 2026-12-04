@@ -320,10 +320,16 @@ mask test), DOTHEROES_HDR_HIGHLIGHTS_REPEAT=<n> (timing); the HDR test's capture
   PASS; **the highlights path on Mesa/RADV** (the offscreen HDR test, scRGB, Medium): tests/hdr_encode_check.py PASS on
   20 of 20 captures in two runs (largest delta E ITP 0.36), every composite transformed, gains up to 2.16 in the Flame
   Temple; **the Vega 8's cost**, below. Two defects found there, fixed by ps3recomp 0188 (section 3.5): the Linux build
-  (0183's SDL_syswm.h) and HDR on a native Wayland surface of an SDR-only panel. One difference to follow up, not H2's:
-  the castle front, the fields and the castle's interior had no pixel past the knee on RADV where Windows and RPCS3
-  have 0.4-0.5 % (RPCS3's scene target over GDB: brightest x 4.26; Windows 4.28) -- the scene's 16-bit values there are
-  being compared. A "[spu_workload] ... async task dispatch ... DROPPED" line in every Linux run, the baseline's too,
+  (0183's SDL_syswm.h) and HDR on a native Wayland surface of an SDR-only panel. **0188 confirmed on Linux** (W-REQ-61,
+  2026-12-04 01:59Z, from the 57663dc bundle): it builds without the Linux instance's local fix; the runtime's ctest
+  rsx_hdr_edid passes; HDR "On" on the SDR-only panel gives SDR under native Wayland (where the surface still offers
+  HDR10 and scRGB) and under XWayland; SDR unchanged again (static scenes 0.00-0.04 of 255, nothing of H2 run). It
+  found the display's reason missing from the log when the first answer is "off" -- fixed in 0188 since (section 3.5).
+  One difference left open, not H2's: the castle front, the fields and the castle's interior had no pixel past the knee
+  on RADV where Windows and RPCS3 have 0.4-0.5 % (RPCS3's scene target over GDB: brightest x 4.26; Windows 4.28); the
+  same composite is transformed a few seconds later (the Flame Wand's fireball), so the capture works there -- the
+  scene's own 16-bit values or the two test installs' settings differ (not compared: the owner ended Linux's H2 work
+  with W-REQ-61). A "[spu_workload] ... async task dispatch ... DROPPED" line in every Linux run, the baseline's too,
   predates H2 and is kept apart.
 - **GPU cost** (RTX 3070; offscreen, so the GPU idles at low clocks and each pass's own timestamps include latency):
   the capture and gain passes recorded 21 times a frame against once (DOTHEROES_HDR_HIGHLIGHTS_REPEAT), the difference
@@ -374,7 +380,7 @@ brighter than its display buffer (48 % of the band at 200 or more): a picture of
   the X11 and Wayland headers, which the Linux toolchain does not carry, and the build stopped ("X11/Xlib.h not found",
   the Linux instance). Its only use -- the window's HWND -- is Windows'; 0188 includes it in the Windows block. The
   backend compiled for x86_64-linux-gnu against build/deps/linux's SDL2 headers fails before 0188 exactly as on Linux
-  and compiles after it; the Linux instance confirms its own build.
+  and compiles after it; the Linux instance confirmed its own build (W-REQ-61).
 - **HDR "On" off Windows:** Windows says whether HDR is on for the window's display (DXGI). Elsewhere H1 let the
   surface's format list decide -- but KDE's native Wayland surfaces list HDR10 and scRGB on an SDR-only laptop panel
   (the Linux instance: an HDR10 swapchain on its SDR panel, KWin mapping it back to SDR). The reliable answer is the
@@ -388,7 +394,9 @@ brighter than its display buffer (48 % of the band at 200 or more): a picture of
     or its EDID's monitor name, every connected display otherwise; that display's desired peak luminance its peak (the
     highlights' headroom); the paper white 203 nits (no system SDR white level);
   - **no EDID readable** (another system, a sandbox): SDR.
-  The log says which: "the window's display: HDR on|off (<why>)". **The limitation:** a display that can show HDR but
+  The log says which, at the first query and at each change: "the window's display: HDR on|off (<why>)" (W-REQ-61
+  found it unsaid when the first answer was "off" -- the state starts at off -- fixed since; that change is in the
+  non-Windows branch only, compiled here for Linux, not run on Linux again). **The limitation:** a display that can show HDR but
   whose HDR the compositor has switched off still gets HDR10 (the compositor maps it to SDR); a sandbox without
   /sys/class/drm gets SDR. Windows is unchanged.
 - **The setting's wording:** "On (when Windows HDR is on)" on Windows, "On (on an HDR display)" elsewhere.
@@ -415,4 +423,5 @@ brighter than its display buffer (48 % of the band at 200 or more): a picture of
 ### 3.7 Status
 
 Implemented and checked on beta7-hdr; **for the owner's final visual review** -- nothing merged into main, nothing
-published. The owner's comments so far: "subtle but awesome where noticeable"; Medium kept as the default.
+published. The Linux instance's part (SDR unchanged, Mesa/RADV, the Vega 8's cost, 0188's build and detection) is
+complete; HDR display validation on Linux is unavailable on its SDR-only hardware, not a failed test. The owner's comments so far: "subtle but awesome where noticeable"; Medium kept as the default.

@@ -1,4 +1,4 @@
-From f429f2b149998f860d2a320a00dde9a2859da7ff Mon Sep 17 00:00:00 2001
+From e46ba0050757d53edc65e452b08f2cbc6307eeea Mon Sep 17 00:00:00 2001
 From: giteaguy <73799093+irnutsmurt@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 17:18:58 -0800
 Subject: [PATCH] rsx_vulkan_backend: HDR off Windows -- the display's EDID
@@ -23,12 +23,15 @@ checks it on synthetic EDIDs (SDR, SDR with a CTA extension, HDR10 with luminanc
 
 The display capability report (0180) says what the surface offers, no longer "HDR output not used": the output follows
 the HDR setting, logged after it.
+
+The log says the display's answer off Windows and what decided it ("the window's display: HDR on|off (<why>)") at the
+first query and at each change. rsx_hdr_edid.h is included off Windows only (its parser has no use on Windows).
 ---
  CMakeLists.txt                  |   6 ++
- libs/video/rsx_hdr_edid.h       |  65 +++++++++++++++++++
- libs/video/rsx_vulkan_backend.c | 109 +++++++++++++++++++++++++++++---
- tests/test_rsx_hdr_edid.c       |  84 ++++++++++++++++++++++++
- 4 files changed, 256 insertions(+), 8 deletions(-)
+ libs/video/rsx_hdr_edid.h       |  65 ++++++++++++++++++
+ libs/video/rsx_vulkan_backend.c | 114 +++++++++++++++++++++++++++++---
+ tests/test_rsx_hdr_edid.c       |  84 +++++++++++++++++++++++
+ 4 files changed, 261 insertions(+), 8 deletions(-)
  create mode 100644 libs/video/rsx_hdr_edid.h
  create mode 100644 tests/test_rsx_hdr_edid.c
 
@@ -121,18 +124,20 @@ index 0000000..613d6b1
 +
 +#endif
 diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
-index ef0b17e..7b12c5d 100644
+index ef0b17e..a6db013 100644
 --- a/libs/video/rsx_vulkan_backend.c
 +++ b/libs/video/rsx_vulkan_backend.c
-@@ -56,6 +56,7 @@
+@@ -56,6 +56,9 @@
  #include "rsx_fp_decompiler.h"
  #include "rsx_shader_spirv.h"
  #include "rsx_draw_engine.h"
-+#include "rsx_hdr_edid.h"   /* dotheroes beta.7 HDR: a display's HDR from its EDID (off Windows) */
++#ifndef _WIN32
++#include "rsx_hdr_edid.h"   /* dotheroes beta.7 HDR: a display's HDR from its EDID (off Windows only) */
++#endif
  #include "../../include/ps3emu/ps3_ftrace.h"  /* PS3_FTRACE timeline: waits, readback, present */
  #include "../../include/ps3emu/osd.h"         /* host messages over the picture: vk_osd_draw */
  #include "vulkan/rsx_vk_fallback_vert.spv.h"
-@@ -67,7 +68,6 @@
+@@ -67,7 +70,6 @@
   * Windows). Same include style as cellPad and cellAudio. */
  #include <SDL2/SDL.h>
  #include <SDL2/SDL_vulkan.h>
@@ -140,7 +145,7 @@ index ef0b17e..7b12c5d 100644
  
  #include <stddef.h>
  #include <stdint.h>
-@@ -84,6 +84,9 @@
+@@ -84,6 +86,9 @@
  #include <windows.h>
  #define COBJMACROS
  #include <dxgi1_6.h>   /* dotheroes beta.7 HDR: the display's HDR state (dxgi.dll loaded when asked) */
@@ -150,7 +155,7 @@ index ef0b17e..7b12c5d 100644
  typedef SRWLOCK vk_mutex_t;
  static inline void vk_mutex_init(vk_mutex_t* m)    { InitializeSRWLock(m); }
  static inline void vk_mutex_lock(vk_mutex_t* m)    { AcquireSRWLockExclusive(m); }
-@@ -2356,7 +2359,79 @@ float rsx_vulkan_backend_hdr_headroom(void)
+@@ -2356,7 +2361,79 @@ float rsx_vulkan_backend_hdr_headroom(void)
  /* what the system says of the display the window is mostly on. Windows: DXGI (IDXGIOutput6::GetDesc1) -- its colour
   * space G2084/P2020 when Windows' HDR is on for it, its luminance range from the EDID -- and DisplayConfig's SDR white
   * level (1000 = 80 nits). The surface's format list cannot tell: it lists HDR formats with HDR off (the RTX 3070).
@@ -231,7 +236,7 @@ index ef0b17e..7b12c5d 100644
  static int vk_hdr_os_query(void)
  {
      s_hdr.os_checked = SDL_GetTicks();
-@@ -2424,8 +2499,22 @@ static int vk_hdr_os_query(void)
+@@ -2424,8 +2501,25 @@ static int vk_hdr_os_query(void)
                 (double)minl, (double)peak, (double)white);
      return 0;
  #else
@@ -248,15 +253,18 @@ index ef0b17e..7b12c5d 100644
 +    } else {
 +        on = vk_hdr_edid_query(&peak, &minl, why, sizeof why);
 +    }
-+    const int was = s_hdr.os_on;
++    /* the answer and what decided it, said at the first query and at each change (os_on starts at 0: an "off" at the
++     * first query would otherwise go unsaid, and with it why) */
++    static int said = -1;
 +    s_hdr.os_on = on; s_hdr.os_peak = peak; s_hdr.os_min = minl;
 +    __atomic_store_n((u32*)&s_hdr.os_white, vk_hdr_fbits(0.0f), __ATOMIC_RELEASE);   /* no system SDR white: 203 */
-+    if (was != on) VK_LOG("the window's display: HDR %s (%s)\n", on ? "on" : "off", why);
++    if (said != on) VK_LOG("the window's display: HDR %s (%s)\n", on ? "on" : "off", why);
++    said = on;
 +    return 0;
  #endif
  }
  
-@@ -2990,10 +3079,10 @@ static int vk_create_swapchain(void)
+@@ -2990,10 +3084,10 @@ static int vk_create_swapchain(void)
                  scrgb |= cs == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
                  at += (size_t)snprintf(line + at, sizeof line - at, "%s%d/%d", i ? " " : "", (int)fmts[i].format, (int)cs);
              }
@@ -271,7 +279,7 @@ index ef0b17e..7b12c5d 100644
          }
      }
      /* dotheroes beta.7 HDR: an HDR pair when asked (s_hdr_req) and offered as a colour attachment -- HDR10 first */
-@@ -3006,7 +3095,11 @@ static int vk_create_swapchain(void)
+@@ -3006,7 +3100,11 @@ static int vk_create_swapchain(void)
              if (s_hdr.os_on == 0) {
                  if (!s_hdr.said) {
                      s_hdr.said = 1;
