@@ -181,7 +181,7 @@ equals SDR-match (delta E ITP under 1, every HDR10 code within one); HDR10 and s
 never builds a game pipeline (the encode's are our own two); at most 0.2 ms on the RTX 3070 at 4K; with HDR off the
 frame is unchanged; the owner's on-screen check on the HDR display.
 
-## 3. H2: HDR highlights (implemented; for the owner's final review)
+## 3. H2: HDR highlights (implemented; played by the owner, Medium the default)
 
 The owner's order (2026-12-03, after accepting H1): highlights above the paper white from the game's own 16-bit float
 data -- sunlight, fire, magic, reflections and bloom where the rendering supports them -- never by brightening the
@@ -374,6 +374,12 @@ settings the 99th percentile goes from 166 to 175 nits (1.8 % of the band bright
 owner's settings from 188 to 336 nits (5.0 % brightened, the brightest 396). RPCS3's own window showed the scene far
 brighter than its display buffer (48 % of the band at 200 or more): a picture of RPCS3's window is not a reference.
 
+Confirmed on the build the owner played (2026-12-04; the H2 test installation, package 57663dc, v1.01, HDR off, the
+same moat; the settings given to the run, the installation's own file unchanged): default settings 0.266 / 0.709 /
+0.780, **3.8 %** -- between RPCS3 and beta.6; the owner's settings (depth of field 0, 16x filtering) 0.243 / 0.781 /
+0.797, **6.5 %**. The finding stands: with HDR off the glints are the original's at default settings, and the depth
+of field at 0 is what sharpens them.
+
 ### 3.5 Off Windows: ps3recomp 0188 [C, M]
 
 - **The Linux build:** 0183 included SDL_syswm.h at the top of rsx_vulkan_backend.c; off Windows that header pulls in
@@ -422,6 +428,8 @@ brighter than its display buffer (48 % of the band at 200 or more): a picture of
 
 ### 3.7 Status
 
-Implemented and checked on beta7-hdr; **for the owner's final visual review** -- nothing merged into main, nothing
-published. The Linux instance's part (SDR unchanged, Mesa/RADV, the Vega 8's cost, 0188's build and detection) is
-complete; HDR display validation on Linux is unavailable on its SDR-only hardware, not a failed test. The owner's comments so far: "subtle but awesome where noticeable"; Medium kept as the default.
+Implemented and checked on beta7-hdr; nothing merged into main, nothing published. The owner played the test build
+("subtle but awesome where noticeable"); Medium stays the default. The owner's remaining question, the water glints
+with HDR off, is answered in 3.4 (faithful at default settings, confirmed on the played build). The Linux instance's
+part (SDR unchanged, Mesa/RADV, the Vega 8's cost, 0188's build and detection) is complete; HDR display validation on
+Linux is unavailable on its SDR-only hardware, not a failed test.
