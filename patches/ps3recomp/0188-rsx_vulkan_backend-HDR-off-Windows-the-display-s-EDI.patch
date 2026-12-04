@@ -1,0 +1,378 @@
+From f429f2b149998f860d2a320a00dde9a2859da7ff Mon Sep 17 00:00:00 2001
+From: giteaguy <73799093+irnutsmurt@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 17:18:58 -0800
+Subject: [PATCH] rsx_vulkan_backend: HDR off Windows -- the display's EDID
+ decides; SDL_syswm.h on Windows only (beta.7 H2)
+
+The Linux build broke at 0183's SDL_syswm.h: off Windows it pulls in the X11 and Wayland headers, which the Linux
+toolchain does not have. Its only use, the window's HWND, is Windows' -- the include moves into the Windows block.
+
+Off Windows the HDR swapchain was taken wherever the surface listed one, but a surface may list HDR10 and scRGB on a
+display that cannot show HDR (KDE's native Wayland surfaces do on an SDR-only laptop panel, then map the picture back to
+SDR), and a Vulkan program has no system query of the display's HDR state (Wayland's colour-management protocol would
+tell: not used). HDR "On" now takes HDR only
+  - inside gamescope (GAMESCOPE_WAYLAND_DISPLAY, or XDG_CURRENT_DESKTOP gamescope), whose WSI layer offers HDR formats
+    only while its own output is HDR -- the surface decides there, as before;
+  - else where the display's EDID (/sys/class/drm, the connected connectors) declares SMPTE ST 2084 in its CTA-861 HDR
+    static metadata block -- the window's display when SDL's display name names its connector or its EDID's monitor
+    name, every connected display otherwise -- its desired peak luminance the display's peak;
+  - and with no EDID readable, not at all (SDR, said once).
+Conservative: a display that can show HDR is never sent HDR it cannot show; one whose HDR the compositor has switched
+off still gets HDR, mapped by the compositor. rsx_hdr_edid.h parses the EDID (header only); tests/test_rsx_hdr_edid.c
+checks it on synthetic EDIDs (SDR, SDR with a CTA extension, HDR10 with luminance, HLG only, truncated, damaged).
+
+The display capability report (0180) says what the surface offers, no longer "HDR output not used": the output follows
+the HDR setting, logged after it.
+---
+ CMakeLists.txt                  |   6 ++
+ libs/video/rsx_hdr_edid.h       |  65 +++++++++++++++++++
+ libs/video/rsx_vulkan_backend.c | 109 +++++++++++++++++++++++++++++---
+ tests/test_rsx_hdr_edid.c       |  84 ++++++++++++++++++++++++
+ 4 files changed, 256 insertions(+), 8 deletions(-)
+ create mode 100644 libs/video/rsx_hdr_edid.h
+ create mode 100644 tests/test_rsx_hdr_edid.c
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 557f1bc..1477332 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -502,6 +502,12 @@ if(PS3RECOMP_BUILD_TESTS)
+     target_include_directories(test_rsx_texture_layout PRIVATE
+         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+     add_test(NAME rsx_texture_layout COMMAND test_rsx_texture_layout)
++    add_executable(test_rsx_hdr_edid tests/test_rsx_hdr_edid.c)   # dotheroes beta.7 HDR
++    target_include_directories(test_rsx_hdr_edid PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video")
++    if(NOT WIN32)
++        target_link_libraries(test_rsx_hdr_edid PRIVATE m)
++    endif()
++    add_test(NAME rsx_hdr_edid COMMAND test_rsx_hdr_edid)
+ 
+ 
+     find_package(Python3 3.10 COMPONENTS Interpreter QUIET)
+diff --git a/libs/video/rsx_hdr_edid.h b/libs/video/rsx_hdr_edid.h
+new file mode 100644
+index 0000000..613d6b1
+--- /dev/null
++++ b/libs/video/rsx_hdr_edid.h
+@@ -0,0 +1,65 @@
++/* dotheroes beta.7 HDR: what a display's EDID says of HDR -- for the platforms without a system query of the display's
++ * HDR state (Linux: a Wayland compositor may offer HDR swapchains on an SDR-only panel and map them back to SDR).
++ *
++ * The EDID's CTA-861 extension carries an HDR static metadata data block (CTA-861-G 7.5.13: extended tag 6) listing
++ * the electro-optical transfer functions the display accepts -- bit 2 SMPTE ST 2084 (PQ, HDR10), bit 3 HLG -- and its
++ * desired content luminance (max and frame average: 50 x 2^(cv/32) nits; min: max x (cv/255)^2 / 100). A display
++ * that declares ST 2084 can show HDR10; one that does not cannot. The base block's monitor name descriptor (0xFC)
++ * names it. Header only: the backend's Linux path and tests/test_rsx_hdr_edid.c. */
++#ifndef RSX_HDR_EDID_H
++#define RSX_HDR_EDID_H
++
++#include <math.h>
++#include <stddef.h>
++#include <string.h>
++
++typedef struct rsx_hdr_edid {
++    int valid;          /* a base block with the EDID header */
++    int st2084;         /* the HDR static metadata block declares SMPTE ST 2084 */
++    int hlg;            /* ... HLG */
++    float max_nits;     /* the desired content max luminance (0: not given) */
++    float max_fall_nits;
++    float min_nits;
++    char name[14];      /* the monitor name descriptor, "" when none */
++} rsx_hdr_edid;
++
++static int rsx_hdr_edid_parse(const unsigned char* e, size_t n, rsx_hdr_edid* o)
++{
++    static const unsigned char head[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
++    memset(o, 0, sizeof *o);
++    if (!e || n < 128 || memcmp(e, head, 8) != 0) return 0;
++    o->valid = 1;
++    for (int d = 54; d <= 108; d += 18) {   /* the four 18-byte descriptors: the monitor name (0xFC) */
++        if (e[d] == 0 && e[d + 1] == 0 && e[d + 3] == 0xFC) {
++            int k = 0;
++            for (; k < 13 && e[d + 5 + k] != 0x0A; k++) o->name[k] = (char)e[d + 5 + k];
++            while (k > 0 && o->name[k - 1] == ' ') k--;
++            o->name[k] = 0;
++        }
++    }
++    const size_t blocks = 1 + (size_t)e[126];
++    for (size_t b = 1; b < blocks && (b + 1) * 128 <= n; b++) {
++        const unsigned char* x = e + b * 128;
++        if (x[0] != 0x02) continue;   /* a CTA-861 extension */
++        const size_t end = x[2];      /* the data block collection: bytes 4 .. end-1 */
++        if (end < 4 || end > 127) continue;
++        for (size_t i = 4; i < end;) {
++            const unsigned tag = x[i] >> 5, len = x[i] & 31u;
++            if (i + 1 + len > end) break;
++            if (tag == 7 && len >= 2 && x[i + 1] == 6) {   /* extended tag 6: HDR static metadata */
++                o->st2084 |= (x[i + 2] & 0x04) != 0;
++                o->hlg |= (x[i + 2] & 0x08) != 0;
++                if (len >= 4 && x[i + 4]) o->max_nits = 50.0f * powf(2.0f, x[i + 4] / 32.0f);
++                if (len >= 5 && x[i + 5]) o->max_fall_nits = 50.0f * powf(2.0f, x[i + 5] / 32.0f);
++                if (len >= 6 && o->max_nits > 0.0f) {
++                    const float c = x[i + 6] / 255.0f;
++                    o->min_nits = o->max_nits * c * c / 100.0f;
++                }
++            }
++            i += 1 + len;
++        }
++    }
++    return 1;
++}
++
++#endif
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index ef0b17e..7b12c5d 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -56,6 +56,7 @@
+ #include "rsx_fp_decompiler.h"
+ #include "rsx_shader_spirv.h"
+ #include "rsx_draw_engine.h"
++#include "rsx_hdr_edid.h"   /* dotheroes beta.7 HDR: a display's HDR from its EDID (off Windows) */
+ #include "../../include/ps3emu/ps3_ftrace.h"  /* PS3_FTRACE timeline: waits, readback, present */
+ #include "../../include/ps3emu/osd.h"         /* host messages over the picture: vk_osd_draw */
+ #include "vulkan/rsx_vk_fallback_vert.spv.h"
+@@ -67,7 +68,6 @@
+  * Windows). Same include style as cellPad and cellAudio. */
+ #include <SDL2/SDL.h>
+ #include <SDL2/SDL_vulkan.h>
+-#include <SDL2/SDL_syswm.h>   /* dotheroes beta.7 HDR: the window's monitor (Windows) */
+ 
+ #include <stddef.h>
+ #include <stdint.h>
+@@ -84,6 +84,9 @@
+ #include <windows.h>
+ #define COBJMACROS
+ #include <dxgi1_6.h>   /* dotheroes beta.7 HDR: the display's HDR state (dxgi.dll loaded when asked) */
++/* dotheroes beta.7 HDR: the window's monitor -- Windows only: elsewhere SDL_syswm.h pulls in the X11 and Wayland headers
++ * (the Linux build has neither, and needs no window handle) */
++#include <SDL2/SDL_syswm.h>
+ typedef SRWLOCK vk_mutex_t;
+ static inline void vk_mutex_init(vk_mutex_t* m)    { InitializeSRWLock(m); }
+ static inline void vk_mutex_lock(vk_mutex_t* m)    { AcquireSRWLockExclusive(m); }
+@@ -2356,7 +2359,79 @@ float rsx_vulkan_backend_hdr_headroom(void)
+ /* what the system says of the display the window is mostly on. Windows: DXGI (IDXGIOutput6::GetDesc1) -- its colour
+  * space G2084/P2020 when Windows' HDR is on for it, its luminance range from the EDID -- and DisplayConfig's SDR white
+  * level (1000 = 80 nits). The surface's format list cannot tell: it lists HDR formats with HDR off (the RTX 3070).
+- * Elsewhere: unknown, the surface's list decides. 0 when known. */
++ * Elsewhere (beta.7 H2) the surface's list cannot tell either -- KDE's native Wayland surfaces offer HDR10 and scRGB on
++ * an SDR-only laptop panel and map them back to SDR -- and there is no system query a Vulkan program can make of the
++ * display's HDR state (Wayland's colour-management protocol would tell: not used here). So:
++ *   - inside gamescope (GAMESCOPE_WAYLAND_DISPLAY, or XDG_CURRENT_DESKTOP gamescope): HDR on -- its WSI layer offers HDR
++ *     formats only while its own output is HDR, so the surface's list decides;
++ *   - else (Linux) the display's EDID (/sys/class/drm/card*-*: the connected ones): HDR on only where the display
++ *     declares SMPTE ST 2084 in its HDR static metadata (rsx_hdr_edid.h) -- the window's display when SDL's display
++ *     name names a connector or the EDID's monitor name, every connected display otherwise; its peak from there;
++ *   - no EDID to read (another system, a sandbox): HDR off. A conservative answer: a display that can show HDR is never
++ *     sent HDR it cannot show; one whose HDR the compositor has switched off still gets HDR (the compositor maps it).
++ * 0 when known. */
++#ifndef _WIN32
++#include <dirent.h>
++/* off Windows (beta.7 H2): 1 when the window's display -- or, when it cannot be told which, every connected display --
++ * declares SMPTE ST 2084 in its EDID; 0 otherwise or with none readable. why: what decided, for the log. */
++static int vk_hdr_edid_query(float* peak, float* minl, char* why, size_t nwhy)
++{
++    char want[128] = "";
++    if (s_vk.window) {
++        const int di = SDL_GetWindowDisplayIndex(s_vk.window);
++        const char* dn = di >= 0 ? SDL_GetDisplayName(di) : NULL;
++        if (dn) snprintf(want, sizeof want, "%s", dn);
++    }
++    DIR* dir = opendir("/sys/class/drm");
++    if (!dir) { snprintf(why, nwhy, "no display EDID readable"); return 0; }
++    int n = 0, all = 1, matched = -1;
++    float apeak = 0.0f, amin = 0.0f, mpeak = 0.0f, mmin = 0.0f;
++    char mname[64] = "";
++    struct dirent* de;
++    while ((de = readdir(dir)) != NULL) {
++        const char* dash = strchr(de->d_name, '-');
++        if (strncmp(de->d_name, "card", 4) != 0 || !dash) continue;   /* a connector: card<N>-<name> */
++        char path[400], st[32] = "";
++        snprintf(path, sizeof path, "/sys/class/drm/%s/status", de->d_name);
++        FILE* f = fopen(path, "rb");
++        if (!f) continue;
++        const size_t ns = fread(st, 1, sizeof st - 1, f);
++        fclose(f);
++        st[ns] = 0;
++        if (strncmp(st, "connected", 9) != 0) continue;
++        snprintf(path, sizeof path, "/sys/class/drm/%s/edid", de->d_name);
++        unsigned char ed[4096];
++        size_t ne = 0;
++        if ((f = fopen(path, "rb")) != NULL) { ne = fread(ed, 1, sizeof ed, f); fclose(f); }
++        rsx_hdr_edid info;
++        if (!rsx_hdr_edid_parse(ed, ne, &info)) continue;
++        n++;
++        all = all && info.st2084;
++        if (info.st2084 && (apeak == 0.0f || (info.max_nits > 0.0f && info.max_nits < apeak))) {
++            apeak = info.max_nits; amin = info.min_nits;
++        }
++        const char* conn = dash + 1;   /* the connector's name: eDP-1, DP-2, HDMI-A-1 */
++        if (want[0] && matched < 0 &&
++            (strstr(want, conn) || (info.name[0] && strstr(want, info.name)))) {
++            matched = info.st2084;
++            mpeak = info.max_nits; mmin = info.min_nits;
++            snprintf(mname, sizeof mname, "%s", conn);
++        }
++    }
++    closedir(dir);
++    if (matched >= 0) {
++        *peak = mpeak; *minl = mmin;
++        snprintf(why, nwhy, "%s's EDID: %s", mname, matched ? "SMPTE ST 2084 declared" : "no HDR transfer declared");
++        return matched;
++    }
++    if (!n) { snprintf(why, nwhy, "no display EDID readable"); return 0; }
++    *peak = all ? apeak : 0.0f; *minl = all ? amin : 0.0f;
++    snprintf(why, nwhy, "%d connected display(s), %s", n,
++             all ? "every one declaring SMPTE ST 2084 in its EDID" : "not every one declaring HDR in its EDID");
++    return all;
++}
++#endif
++
+ static int vk_hdr_os_query(void)
+ {
+     s_hdr.os_checked = SDL_GetTicks();
+@@ -2424,8 +2499,22 @@ static int vk_hdr_os_query(void)
+                (double)minl, (double)peak, (double)white);
+     return 0;
+ #else
+-    s_hdr.os_on = -1;
+-    return -1;
++    const char* gs = getenv("GAMESCOPE_WAYLAND_DISPLAY");
++    const char* desk = getenv("XDG_CURRENT_DESKTOP");
++    int on = 0;
++    float peak = 0.0f, minl = 0.0f;
++    char why[200];
++    if ((gs && *gs) || (desk && strstr(desk, "gamescope"))) {
++        on = 1;
++        snprintf(why, sizeof why, "gamescope: its output decides");
++    } else {
++        on = vk_hdr_edid_query(&peak, &minl, why, sizeof why);
++    }
++    const int was = s_hdr.os_on;
++    s_hdr.os_on = on; s_hdr.os_peak = peak; s_hdr.os_min = minl;
++    __atomic_store_n((u32*)&s_hdr.os_white, vk_hdr_fbits(0.0f), __ATOMIC_RELEASE);   /* no system SDR white: 203 */
++    if (was != on) VK_LOG("the window's display: HDR %s (%s)\n", on ? "on" : "off", why);
++    return 0;
+ #endif
+ }
+ 
+@@ -2990,10 +3079,10 @@ static int vk_create_swapchain(void)
+                 scrgb |= cs == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+                 at += (size_t)snprintf(line + at, sizeof line - at, "%s%d/%d", i ? " " : "", (int)fmts[i].format, (int)cs);
+             }
+-            fprintf(stderr, "[RSX vulkan] the display's HDR capability: HDR10 (ST 2084) %s, scRGB (extended linear sRGB) "
+-                            "%s -- the game's output: SDR in sRGB, HDR output not used (%u surface format(s), "
+-                            "format/colour space: %s)\n", hdr10 ? "available" : "not available",
+-                    scrgb ? "available" : "not available", nf, line);
++            fprintf(stderr, "[RSX vulkan] the display's surface offers HDR10 (ST 2084): %s, scRGB (extended linear sRGB): "
++                            "%s -- the output follows the HDR setting, said below (%u surface format(s), "
++                            "format/colour space: %s)\n", hdr10 ? "yes" : "no",
++                    scrgb ? "yes" : "no", nf, line);
+         }
+     }
+     /* dotheroes beta.7 HDR: an HDR pair when asked (s_hdr_req) and offered as a colour attachment -- HDR10 first */
+@@ -3006,7 +3095,11 @@ static int vk_create_swapchain(void)
+             if (s_hdr.os_on == 0) {
+                 if (!s_hdr.said) {
+                     s_hdr.said = 1;
++#ifdef _WIN32
+                     VK_LOG("HDR is on in the settings, but Windows' HDR is off for this display: SDR\n");
++#else
++                    VK_LOG("HDR is on in the settings, but the display is not taken for an HDR one: SDR\n");
++#endif
+                 }
+                 want = 0;
+             }
+diff --git a/tests/test_rsx_hdr_edid.c b/tests/test_rsx_hdr_edid.c
+new file mode 100644
+index 0000000..bed0c75
+--- /dev/null
++++ b/tests/test_rsx_hdr_edid.c
+@@ -0,0 +1,84 @@
++/* dotheroes beta.7 HDR: rsx_hdr_edid_parse on synthetic EDIDs -- an SDR monitor (no CTA extension), an SDR monitor
++ * whose CTA extension has no HDR block, an HDR10 monitor (ST 2084 with luminance), an HLG-only one, a truncated
++ * extension, a damaged header. */
++#include <stdio.h>
++#include <string.h>
++
++#include "rsx_hdr_edid.h"
++
++static int fails;
++#define CHECK(c, what) do { if (!(c)) { printf("FAIL: %s\n", what); fails++; } } while (0)
++
++static void base(unsigned char* e, const char* name, int ext)
++{
++    static const unsigned char head[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
++    memset(e, 0, 128);
++    memcpy(e, head, 8);
++    unsigned char* d = e + 72;   /* the second descriptor: the monitor name */
++    d[3] = 0xFC;
++    size_t k = 0;
++    for (; name[k] && k < 13; k++) d[5 + k] = (unsigned char)name[k];
++    if (k < 13) d[5 + k++] = 0x0A;
++    for (; k < 13; k++) d[5 + k] = ' ';
++    e[126] = (unsigned char)ext;
++}
++
++/* a CTA-861 extension: a video block (2 bytes), then the given extended blocks, then the DTDs */
++static void cta(unsigned char* x, const unsigned char* blocks, size_t nb)
++{
++    memset(x, 0, 128);
++    x[0] = 0x02; x[1] = 0x03;
++    size_t i = 4;
++    x[i++] = (2u << 5) | 2u; x[i++] = 16; x[i++] = 4;   /* a video data block: two VICs */
++    memcpy(x + i, blocks, nb);
++    i += nb;
++    x[2] = (unsigned char)i;
++}
++
++int main(void)
++{
++    unsigned char e[512];
++    rsx_hdr_edid o;
++
++    base(e, "SDR PANEL", 0);
++    CHECK(rsx_hdr_edid_parse(e, 128, &o) && o.valid, "SDR: parsed");
++    CHECK(!o.st2084 && !o.hlg, "SDR: no HDR transfer");
++    CHECK(!strcmp(o.name, "SDR PANEL"), "SDR: the monitor's name");
++
++    base(e, "SDR TV", 1);
++    {
++        const unsigned char colorimetry[] = { (7u << 5) | 3u, 5, 0x80, 0x00 };   /* extended tag 5: colorimetry only */
++        cta(e + 128, colorimetry, sizeof colorimetry);
++    }
++    CHECK(rsx_hdr_edid_parse(e, 256, &o) && !o.st2084, "an extension without the HDR block: no HDR");
++
++    base(e, "HDR MONITOR", 1);
++    {
++        /* extended tag 6: EOTFs SDR + ST 2084 (0x05), descriptor type 1, max 115 (~600 nits), avg 90, min 26 */
++        const unsigned char hdr[] = { (7u << 5) | 6u, 6, 0x05, 0x01, 115, 90, 26 };
++        cta(e + 128, hdr, sizeof hdr);
++    }
++    CHECK(rsx_hdr_edid_parse(e, 256, &o) && o.st2084 && !o.hlg, "HDR10: ST 2084 declared");
++    CHECK(o.max_nits > 600.0f && o.max_nits < 625.0f, "HDR10: max luminance from code 115 (about 603 nits)");
++    CHECK(o.max_fall_nits > 340.0f && o.max_fall_nits < 360.0f, "HDR10: frame-average luminance from code 90");
++    CHECK(o.min_nits > 0.0f && o.min_nits < 1.0f, "HDR10: min luminance");
++    CHECK(!strcmp(o.name, "HDR MONITOR"), "HDR10: the monitor's name");
++
++    base(e, "HLG TV", 1);
++    {
++        const unsigned char hlg[] = { (7u << 5) | 3u, 6, 0x09, 0x01 };   /* SDR + HLG, no luminance */
++        cta(e + 128, hlg, sizeof hlg);
++    }
++    CHECK(rsx_hdr_edid_parse(e, 256, &o) && !o.st2084 && o.hlg && o.max_nits == 0.0f, "HLG only: no ST 2084");
++
++    base(e, "TRUNCATED", 1);
++    CHECK(rsx_hdr_edid_parse(e, 128, &o) && o.valid && !o.st2084, "the extension missing from the bytes: base only");
++
++    base(e, "BROKEN", 0);
++    e[0] = 0x12;
++    CHECK(!rsx_hdr_edid_parse(e, 128, &o) && !o.valid, "a damaged header: not an EDID");
++    CHECK(!rsx_hdr_edid_parse(e, 64, &o), "too short: not an EDID");
++
++    printf("rsx_hdr_edid: %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
++    return fails ? 1 : 0;
++}
+-- 
+2.56.0.windows.3
+

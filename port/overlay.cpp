@@ -182,9 +182,14 @@ std::vector<Item> page_items(int p)
                  { "DOTHEROES_SHADOW_DETAIL", "Shadow detail", { { "standard", "Standard" }, { "high", "High" } }, 1,
                    "standard" },
                  { "DOTHEROES_SHADOW_OCCLUSION", "Ambient occlusion", { { "off", "Off" }, { "on", "On" } }, 1, "off" },
-                 /* beta.7 HDR (H1): HDR output where Windows' HDR is on for the window's display, its brightness of
-                  * normal scenes (the paper white: Windows' own SDR content brightness, or nits); live */
+                 /* beta.7 HDR (H1): HDR output where the window's display is in HDR -- Windows' own HDR switch for it;
+                  * elsewhere a display whose EDID declares HDR (ps3recomp 0188) -- and its brightness of normal scenes
+                  * (the paper white: Windows' own SDR content brightness, or nits); live */
+#ifdef _WIN32
                  { "DOTHEROES_HDR", "HDR", { { "off", "Off" }, { "on", "On (when Windows HDR is on)" } }, 1, "off" },
+#else
+                 { "DOTHEROES_HDR", "HDR", { { "off", "Off" }, { "on", "On (on an HDR display)" } }, 1, "off" },
+#endif
                  { "DOTHEROES_HDR_BRIGHTNESS", "HDR brightness",
                    { { "auto", "Match Windows" }, { "100", "100 nits" }, { "150", "150 nits" }, { "203", "203 nits" },
                      { "250", "250 nits" }, { "300", "300 nits" }, { "400", "400 nits" } }, 1, "auto" },
