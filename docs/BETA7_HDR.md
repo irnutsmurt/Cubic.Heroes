@@ -256,35 +256,47 @@ mask test), DOTHEROES_HDR_HIGHLIGHTS_REPEAT=<n> (timing); the HDR test's capture
 
 ### 3.3 Checks [M] (2026-12-03, Windows, RTX 3070, development builds of beta7-hdr, v1.00 unless said)
 
-- **Colour and gain, offscreen** (tests/hdr_encode_check.py on 20 captures of tests/scripts/hdr_scenes.drive, scRGB,
-  paper white 240 nits, Medium): **PASS** -- every pixel the SDR light times one factor (largest delta E ITP 0.36
-  against the SDR light so scaled: the game's colours kept), the factors 1.00-2.14 (Medium's highest 2.2), nothing
-  above the paper white times it; the captures without highlights (dark dungeons, the Aqua pool) equal H1 (delta E ITP
-  0.07). The Flame Wand's cast in the dark dungeon met a dialogue box (the drive pages through it now).
+- **Colour and gain, offscreen** (tests/hdr_encode_check.py on the 20 captures of tests/scripts/hdr_scenes.drive,
+  scRGB, paper white 240 nits): **PASS at Medium and at High** -- every pixel the SDR light times one factor (largest
+  delta E ITP 0.37 against the SDR light so scaled: the game's colours kept), the factors 1.00-2.17 at Medium (its
+  highest 2.2) and 1.00-2.76 at High (3.0), nothing above the paper white times the highest; the captures without
+  highlights equal H1 (delta E ITP 0.07).
 - **Where the gain may apply** (tests/hdr_mask_check.py, DOTHEROES_HDR_HIGHLIGHTS_TEST=flat; the castle front, the
   game's menu open, its map open, an area change): **PASS** -- all or nothing (0.00 % between); the HUD's text, icons,
   outlines and minimap excluded (4.7 % of the plain scene), the menu's text, icons and outlines too; dark translucent
   panels (the HUD's boxes, the menu's panels) keep the gain, the highlights dimmed with what is under them.
-- **The scenes at Medium** (tests/hdr_compare.py; paper white 240 nits; H1's brightest is the paper white, its white
-  text):
+- **The scenes** (tests/hdr_compare.py; paper white 240 nits; H1's brightest is the paper white -- its white text):
 
-  | Scene | H2 brightest | brightened | above the paper white | mean light, H1 -> H2 |
+  | Scene | H2 brightest, Medium / High | brightened (Medium) | above the paper white | mean light, H1 -> H2 |
   |---|---|---|---|---|
-  | castle front | 369 nits | 0.33 % | 0.06 % | 58.4 -> 58.5 |
-  | the Flame Wand's fireball, castle front | 374 nits | 1.0 % | 0.27 % | 60.2 -> 60.7 |
-  | Field 5 (water) | 391 nits | 0.53 % | 0.31 % | 45.6 -> 46.0 |
-  | castle interior | 316 nits | 0.10 % | 0.02 % | 60.6 -> 60.6 |
+  | castle front | 371 / 452 nits | 0.38 % | 0.07 % | 58.5 -> 58.6 |
+  | the Flame Wand's fireball, castle front | 386 / 464 nits | 0.97 % | 0.28 % | 60.7 -> 61.1 |
+  | Field 5 (water) | 393 / 480 nits | 0.39 % | 0.21 % | 44.7 -> 45.0 |
+  | castle interior | 341 / 380 nits | 0.08 % | 0.01 % | 60.5 -> 60.5 |
   | temple 1, a lamp-lit room; temple 1's second map | -- | 0 % | 0 % | unchanged |
-  | **Flame Temple entrance (issue #20's fire pillar)** | 413 nits | 2.2 % | 1.3 % | 10.0 -> 12.3 |
-  | Flame Temple, two lava rooms | 240 nits | 0.2 % | 0 % | unchanged |
-  | Aqua Temple pool / second room | 240 / 240 nits | 0 / 0.19 % | 0 / 0 % | unchanged |
-  | the Flame Temple's guardian (fireballs) | 363-390 nits | 0.09-0.27 % | 0.06-0.18 % | +1-3 % |
-  | the last enemy | 240-269 nits | 0.8-1.1 % | 0 % | +0.5 % or less |
+  | **Flame Temple entrance (issue #20's fire pillar)** | 409 / 529 nits | 2.5 % | 1.1 % | 10.3 -> 12.3 |
+  | Flame Temple, two lava rooms | 240 / 240 nits | 0.3-0.5 % | 0 % | unchanged |
+  | Aqua Temple pool / second room | 240 / 240 nits | 0 / 0.18 % | 0 % | unchanged |
+  | the Flame Temple's guardian (fireballs) | 376-397 / 459 nits | 0.07-0.36 % | 0.04-0.24 % | +1-3 % |
+  | the last enemy | 240-249 / 241 nits | 0.5-1.0 % | 0.01 % or less | +0.5 % or less |
 
-  **Issue #20:** the fire pillar itself is the brightest thing in the game at Medium (1.7x the paper white, 2.2 % of
-  the frame); its glare and the halo around it are not brightened (they are the composite's glare term, outside the
-  tone input), and the lava rooms -- 9-12 % of their frames brightened with the largest channel -- are untouched with
-  luminance.
+  **Issue #20:** the fire pillar itself is the brightest thing in the game (1.7x the paper white at Medium, 2.2x at
+  High, 2.5 % of the frame); its glare and the halo around it are not brightened (they are the composite's glare
+  term, outside the tone input), and the lava rooms -- 9-12 % of their frames brightened when the largest channel
+  decided -- are untouched with luminance. The Flame Wand's cast in the dark dungeon did not happen in the drive (the
+  hero still in the room's arrival event): the wand is covered by the castle front's two casts.
+- **On screen, Windows' HDR on** (the H2 test installation, v1.01; 2026-12-03 23:03-23:10Z): **HDR10 switched live**
+  (tests/hdr_live_check.py): the swapchains SDR, HDR10, SDR, HDR10, SDR as in H1; **the highlights stepped in the
+  in-game menu -- Low, Off, Low, Medium, High, Medium -- each drawn at once**, off and on with HDR; 1,765 frames
+  presented with the gain; no game pipeline built in play -- PASS. **scRGB** (--scrgb): every swapchain scRGB
+  (RGBA16F), the same steps, 3,221 frames with the gain -- PASS. **The window across displays**
+  (tests/hdr_display_move_check.py): dragged from the HDR display to the SDR one and back -- the display reported on,
+  off, on, the swapchains HDR10, SDR, HDR10, the highlights on, off, on; a clean exit -- PASS. (A first run stepped all
+  six levels in one visit of the menu: each was applied, but the game is paused while the menu is open, so only the
+  last was ever drawn -- the drive now makes each step a visit of its own.)
+- **SDR unchanged** (the H2 development build, HDR off; offscreen, the display untouched): **the seven RPCS3 reference
+  scenes all within the accepted figures**; the unit tests 655 OK (32 skipped). With HDR off the H2 code does nothing:
+  the capture and the gain return at once, the runtime's present is H1's (itself SDR's when HDR is out).
 - **GPU cost** (RTX 3070; offscreen, so the GPU idles at low clocks and each pass's own timestamps include latency):
   the capture and gain passes recorded 21 times a frame against once (DOTHEROES_HDR_HIGHLIGHTS_REPEAT), the difference
   over 20 -- by their own timestamps / by the busy frame's total:
@@ -298,11 +310,33 @@ mask test), DOTHEROES_HDR_HIGHLIGHTS_REPEAT=<n> (timing); the HDR test's capture
   The encode with a gain map costs what H1's does (its full-clock readings 0.040, 0.068, 0.146 ms at 1080p, 1440p, 4K
   output, with and without a map). With HDR off, or the highlights Off, nothing runs.
 
+### 3.4 The water's glints (the owner's question, 2026-12-03) [M]
+
+The owner found the castle front's water glints excessively bright, with HDR on and off. The same moat compared at
+the same spawn and camera (the castle-front save; the moat's band of the frame, 1280 x 95 pixels; the water animates,
+so six frames a run, two for RPCS3):
+
+| | mean light | 99th percentile | 99.9th | pixels with every channel 200 or more |
+|---|---|---|---|---|
+| **RPCS3** (v1.00; its display buffers read over GDB) | 0.271 | 0.703 | 0.772 | **3.6 %** |
+| beta.6 (released, v1.01) | 0.274 | 0.711 | 0.775 | 4.2 % |
+| **beta.7, HDR off, default settings** (v1.00; two runs) | 0.266 | 0.688 | 0.768 | **3.0 %** |
+| beta.7, 16x anisotropic filtering | 0.270 | 0.710 | 0.781 | 4.1 % |
+| beta.7, **depth of field 0** | 0.248 | 0.781 | 0.797 | 6.4 % |
+| beta.7, both (the owner's settings; the installation's own run: 7.9 %) | 0.253 | 0.788 | 0.797 | 7.2 % |
+
+(linear light of the 8-bit picture decoded with gamma 2.2; 0.8 is the composite's white.) **At default settings the
+glints are the original's**, in beta.6 and in beta.7 with HDR off -- no renderer difference, nothing from the HDR work.
+The original blurs the distant moat with its depth of field; with the depth of field off (beta.7's setting, #18) the
+water's sparkle texture is drawn sharp -- twice the bright pixels, and the game's own glare makes larger blooms from
+them; 16x filtering adds a little. HDR at Medium then lifts the glints that cross its knee: on the moat at default
+settings the 99th percentile goes from 166 to 175 nits (1.8 % of the band brightened, the brightest 361); with the
+owner's settings from 188 to 336 nits (5.0 % brightened, the brightest 396). RPCS3's own window showed the scene far
+brighter than its display buffer (48 % of the band at 200 or more): a picture of RPCS3's window is not a reference.
+
 ### 3.4 Still to do
 
-- On screen, Windows' HDR on: HDR10 switched live with the highlights stepped (tests/hdr_live_check.py), the same in
-  scRGB (--scrgb), the window across the HDR and SDR displays (tests/hdr_display_move_check.py).
-- SDR unchanged: the seven RPCS3 reference scenes and the unit tests on the H2 build; the 166-map sweep with the
-  highlights on, both versions (the transform met in every map's composite, nothing built in play).
-- The owner's review of the comparisons and the cost; on the Linux side, W-REQ-60 (SDR unchanged, the highlights path
-  on Mesa, the iGPU's cost).
+- The 166-map sweep with the highlights on, both versions (the transform met in every map's composite, nothing built
+  in play) -- under way.
+- The owner's review of the comparisons and the cost (Medium the default, the owner's word); on the Linux side,
+  W-REQ-60 (SDR unchanged, the highlights path on Mesa, the iGPU's cost).
