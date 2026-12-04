@@ -4,9 +4,12 @@ OpenGL one, through GLX; where the X server refuses SDL's first GLX context (Bad
 launcher used to end at once with code 1 (Xlib's default error handler), before its software renderer was tried.
 
 Each case starts the launcher with an empty installation (the "isn't installed yet" page, as on a first start from
-RecompLauncher) on a private Xvfb server -- never the desktop: DISPLAY is Xvfb's, WAYLAND_DISPLAY is removed and SDL's
-x11 driver is asked for (the desktop guard's launcher_env would choose SDL's windowless driver, which never reaches
-GLX) -- with a scripted test (--nav-test) that waits for the page (its focus on "Install the game"), takes a picture and quits.
+RecompLauncher) through the desktop guard on the runner's own Xvfb server, never the desktop
+(desktop_guard.PrivateX11 and private_x11_env: launcher_env's hidden environment with no desktop display, then only
+DISPLAY pointed at the private server and SDL's x11 driver asked for; its Watch allows that server's socket alone),
+with a scripted test (--nav-test) that waits for the page (its focus on "Install the game"), takes a picture and
+quits. The launcher runs in a process group of its own, ended as a whole on a timeout; the Xvfb is stopped after
+each case.
 
   plain          GLX as Xvfb offers it (Mesa's): the accelerated renderer, as before
   glx-refused    LIBGL_ALWAYS_INDIRECT=1 -- indirect GLX, which Xvfb (like XWayland) refuses: the case of the issue
@@ -19,16 +22,19 @@ blank frame), and the launcher's log names its renderer (and, where GLX is refus
   python3 tests/launcher_glx_fallback.py [--launcher <CubicHeroes>] [--only glx-refused] [--work <dir>]
 
 The launcher tested is this checkout's build (build/launcher/CubicHeroes) unless --launcher names another (a
-package's). Skipped (exit 0) where it cannot run: not Linux, or no xvfb-run.
+package's). Skipped (exit 0) where it cannot run: not Linux, or no Xvfb.
 """
 import argparse
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+import desktop_guard  # noqa: E402
 
 SCRIPT = """# issue #22: the launcher's page drawn, its picture taken
 until 3000 Install the game
@@ -64,23 +70,34 @@ def run_case(name, launcher, work, timeout):
     with open(script, "w", encoding="utf-8") as f:
         f.write(SCRIPT)
     env = {k: v for k, v in os.environ.items()
-           if k not in ("WAYLAND_DISPLAY", "SDL_VIDEODRIVER", "LIBGL_ALWAYS_INDIRECT", "__EGL_VENDOR_LIBRARY_FILENAMES",
+           if k not in ("SDL_VIDEODRIVER", "LIBGL_ALWAYS_INDIRECT", "__EGL_VENDOR_LIBRARY_FILENAMES",
                         "SDL_VIDEO_X11_FORCE_EGL", "SDL_RENDER_DRIVER", "SDL_FRAMEBUFFER_ACCELERATION",
                         "CUBIC_INSTALL_DIR", "RECOMPLAUNCHER", "CUBIC_LAUNCHER", "CUBIC_DIRECT_PLAY")}
     home = os.path.join(d, "home")
     env.update(HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"), XDG_DATA_HOME=os.path.join(home, ".local", "share"),
-               XDG_CACHE_HOME=os.path.join(home, ".cache"), SDL_VIDEODRIVER="x11", CUBIC_NAV_HIDDEN="0",
+               XDG_CACHE_HOME=os.path.join(home, ".cache"),
                HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9")
     env.pop("NO_PROXY", None)
-    env.update(CASES[name])
-    cmd = ["xvfb-run", "-a", "-s", "-screen 0 1280x800x24",
-           launcher, "--install-dir", os.path.join(d, "install"), "--nav-test", script, "--nav-size", "1280x800"]
-    with open(os.path.join(d, "stderr.log"), "wb") as err:
+    cmd = [launcher, "--install-dir", os.path.join(d, "install"), "--nav-test", script, "--nav-size", "1280x800"]
+    violation = None
+    with desktop_guard.PrivateX11("1280x800") as server, open(os.path.join(d, "stderr.log"), "wb") as err:
+        desktop_guard.private_x11_env(env, server)
+        env.update(CASES[name])
+        p = subprocess.Popen(cmd, cwd=d, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
+                             start_new_session=True)
+        watch = desktop_guard.Watch(p, "the launcher (GLX fallback test)", private=[server.socket]).start()
         try:
-            rc = subprocess.run(cmd, cwd=d, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
-                                timeout=timeout).returncode
+            rc = p.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             rc = "timeout"
+        finally:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)   # the launcher and anything it started: no orphans
+            except OSError:
+                pass
+            p.wait()
+            watch.stop()
+            violation = watch.violation
     with open(os.path.join(d, "stderr.log"), encoding="utf-8", errors="replace") as f:
         log = f.read()
     nav = ""
@@ -88,6 +105,8 @@ def run_case(name, launcher, work, timeout):
         with open(script + ".log", encoding="utf-8", errors="replace") as f:
             nav = f.read()
     problems = []
+    if violation:
+        problems.append(violation)
     if rc != 0:
         problems.append(f"exit {rc}" + (" (an X error ended it)" if "X Error of failed request" in log else ""))
     problems += [ln for ln in nav.splitlines() if ln.strip() and " page=" not in ln]   # a failed step, a picture not taken
@@ -116,8 +135,8 @@ def main():
     ap.add_argument("--work")
     ap.add_argument("--timeout", type=int, default=120)
     a = ap.parse_args()
-    if not sys.platform.startswith("linux") or not shutil.which("xvfb-run"):
-        print("launcher_glx_fallback: skipped (Linux with xvfb-run only)")
+    if not sys.platform.startswith("linux") or not shutil.which("Xvfb"):
+        print("launcher_glx_fallback: skipped (Linux with Xvfb only)")
         return 0
     if not os.access(a.launcher, os.X_OK):
         print(f"launcher_glx_fallback: no launcher at {a.launcher}")
