@@ -294,6 +294,12 @@ mask test), DOTHEROES_HDR_HIGHLIGHTS_REPEAT=<n> (timing); the HDR test's capture
   off, on, the swapchains HDR10, SDR, HDR10, the highlights on, off, on; a clean exit -- PASS. (A first run stepped all
   six levels in one visit of the menu: each was applied, but the game is paused while the menu is open, so only the
   last was ever drawn -- the drive now makes each step a visit of its own.)
+- **The 166-map sweep with the highlights on** (v1.00's development build, the offscreen HDR path, Medium; the composite
+  census over every map): **166 of 166 maps arrived**, each where the baseline has it; every composite met was one of
+  the two structures and **the transform found its tone curve in all of them** (no composite left without highlights);
+  the highlights' gain on every frame with a composite. v1.01: its composite program is byte for byte v1.00's (the
+  same program in beta.6's and beta.7's v1.01 installations); the development build of v1.01 does not boot in the
+  development harness (v1.00's disc files), so v1.01 is covered by the on-screen checks and the installed runs.
 - **SDR unchanged** (the H2 development build, HDR off; offscreen, the display untouched): **the seven RPCS3 reference
   scenes all within the accepted figures**; the unit tests 655 OK (32 skipped). With HDR off the H2 code does nothing:
   the capture and the gain return at once, the runtime's present is H1's (itself SDR's when HDR is out).
@@ -336,7 +342,5 @@ brighter than its display buffer (48 % of the band at 200 or more): a picture of
 
 ### 3.4 Still to do
 
-- The 166-map sweep with the highlights on, both versions (the transform met in every map's composite, nothing built
-  in play) -- under way.
 - The owner's review of the comparisons and the cost (Medium the default, the owner's word); on the Linux side,
   W-REQ-60 (SDR unchanged, the highlights path on Mesa, the iGPU's cost).
