@@ -176,6 +176,9 @@ void     cellGcm_set_flip_immediate(int on);   /* benchmarks: a flip completes o
  * readback per present; PS3RECOMP_VK_WINDOW=1 shows it in a window,
  * PS3RECOMP_VK_DUMP=<file> writes each presented frame (rsx_vulkan_backend.h). */
 extern "C" int  rsx_vulkan_backend_init(uint32_t w, uint32_t h, const char* title);
+/* beta.7 HDR (H1): the window's output (rsx_vulkan_backend.h); weak: a runtime without it stays SDR */
+extern "C" void rsx_vulkan_backend_request_hdr(int mode, float paper_nits, float peak_nits, float min_nits)
+    __attribute__((weak));
 extern "C" void rsx_vulkan_backend_present(void);
 extern "C" void rsx_vulkan_backend_present_begin(void);
 extern "C" void rsx_vulkan_backend_present_finish(void);
@@ -1547,6 +1550,15 @@ static void apply_pc_settings(void)
     const bool vsync_off = v && *v == '0';
     if (vsync_off) set_default_env("PS3RECOMP_VK_PRESENT_MODE", "immediate");
     if (const char* d = getenv("DOTHEROES_DISPLAY_MODE")) set_default_env("PS3RECOMP_VK_DISPLAY_MODE", d);
+    /* beta.7 HDR (H1): DOTHEROES_HDR=on -- HDR10 (else scRGB) output where Windows' HDR is on for the window's display,
+     * SDR elsewhere and whenever it is off; DOTHEROES_HDR_BRIGHTNESS: the paper white, "auto" (Windows' SDR content
+     * brightness) or nits. The runtime asks the system and follows it while the game runs (docs/BETA7_HDR.md). */
+    if (rsx_vulkan_backend_request_hdr) {
+        const char* h = getenv("DOTHEROES_HDR");
+        const char* b = getenv("DOTHEROES_HDR_BRIGHTNESS");
+        rsx_vulkan_backend_request_hdr(h && !strcmp(h, "on") ? 1 : 0, b && *b && strcmp(b, "auto") ? (float)atof(b) : 0.0f,
+                                       0.0f, 0.0f);
+    }
     if (const char* o = getenv("DOTHEROES_PERF_OVERLAY"))
         set_default_env("PS3_OSD_FPS", !strcmp(o, "graph") ? "2" : !strcmp(o, "fps") ? "1" : "0");
     /* the prompt style the launcher and the in-game menu share (LAUNCHER_PROMPTS): the game's own prompts

@@ -4954,6 +4954,12 @@ static void page_settings()
     ImGui::PopStyleVar();
     for (size_t i = 0; i < g_st.settings["problems"].size(); i++)
         text_col(col::warm, "%s", g_st.settings["problems"][i].str().c_str());
+    // beta.7 HDR: what "On" waits for -- Windows' own HDR switch there; elsewhere a display that declares HDR
+#ifdef _WIN32
+    static const char* const kHdrOnLabel = "On (when Windows HDR is on)";
+#else
+    static const char* const kHdrOnLabel = "On (on an HDR display)";
+#endif
     static const std::map<std::string, std::vector<std::pair<std::string, std::string>>> choices = {
         { "DOTHEROES_FPS", { { "30", "30 fps (the original)" }, { "60", "60 fps" }, { "75", "75 fps" }, { "100", "100 fps" },
                              { "120", "120 fps" }, { "144", "144 fps" }, { "165", "165 fps" }, { "240", "240 fps" },
@@ -4965,6 +4971,12 @@ static void page_settings()
                                     { "custom", "Custom" } } },
         { "DOTHEROES_PERF_OVERLAY", { { "off", "Off" }, { "fps", "Frame rate" }, { "graph", "Frame rate and times" } } },
         { "DOTHEROES_SCALING", { { "smooth", "Smooth" }, { "sharp", "Sharp (whole pixels)" } } },   // beta.7 G3
+        { "DOTHEROES_HDR", { { "off", "Off" }, { "on", kHdrOnLabel } } },                            // beta.7 HDR (H1)
+        { "DOTHEROES_HDR_BRIGHTNESS", { { "auto", "Match Windows" }, { "100", "100 nits" }, { "150", "150 nits" },
+                                        { "203", "203 nits" }, { "250", "250 nits" }, { "300", "300 nits" },
+                                        { "400", "400 nits" } } },
+        { "DOTHEROES_HDR_HIGHLIGHTS", { { "off", "Off (as SDR)" }, { "low", "Low" }, { "medium", "Medium" },
+                                        { "high", "High" } } },                                         // beta.7 HDR (H2)
         { "DOTHEROES_TEXTURE_FILTERING", { { "game", "Game default" }, { "2", "2x anisotropic" }, { "4", "4x anisotropic" },
                                            { "8", "8x anisotropic" }, { "16", "16x anisotropic" } } },   // beta.7 G5
         { "DOTHEROES_SHADOW_DETAIL", { { "standard", "Standard" }, { "high", "High" } } },   // beta.7 G6a

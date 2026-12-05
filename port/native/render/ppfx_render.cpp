@@ -76,6 +76,7 @@
 #include <unordered_map>
 #include <vector>
 #include <unordered_set>
+#include <regex>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -546,7 +547,8 @@ const VkDeviceSize kReadbackPoolBytes = 256ull << 20; // free native readback bu
 // What a stretch of a batch's GPU time went to: the time from one timestamp
 // to the next goes to the operation recorded between them (its barriers
 // included).
-enum Sect : uint8_t { kSectDraw = 0, kSectCopy = 1, kSectReadback = 2, kSectOther = 3, kSectAo = 4 };   // kSectAo: beta.7 G6b
+// kSectAo: beta.7 G6b; kSectHdr: beta.7 HDR H2
+enum Sect : uint8_t { kSectDraw = 0, kSectCopy = 1, kSectReadback = 2, kSectOther = 3, kSectAo = 4, kSectHdr = 5 };
 const uint32_t kQueries = 2048;
 
 struct Batch {
@@ -1584,8 +1586,9 @@ static VkBool32 depth_clamp(uint32_t zminmax)
 // The pipeline for this record: its programs as the engine makes them, with
 // the record's texture, sampler and surface parameters, and its render state.
 // 0 when it cannot be made.
+const Pipe* hl_pipeline(uint64_t k, const PipeState& s, const ProgParams& pp, const rsx_fp_constant_block& consts);
 const Pipe* pipeline(const Rec* r, const rsx_vertex_layout_plan& layout, VkFormat rt, rsx_fp_constant_block* consts,
-                     bool dof_fold = false)
+                     bool dof_fold = false, bool hl = false)
 {
     const State& st = r->st;
     const uint8_t* vp = r->vp->bytes.data();
@@ -1645,7 +1648,13 @@ const Pipe* pipeline(const Rec* r, const rsx_vertex_layout_plan& layout, VkForma
     }
     const Tr tr = { fp_ctrl, srgb, cube, vol, shadow_mask, unnorm_mask, gamma_units, expand_units, layout.mask, 0u, 0u,
                     gamma, expand, (const uint32_t (*)[3])unnorm, shadow };
-    const uint64_t k = key_ppfx(vp, vp_bytes, fp, fp_size, s, tr);
+    const uint64_t k = key_ppfx(vp, vp_bytes, fp, fp_size, s, tr) ^ (hl ? 0x4844523248494C31ull : 0ull);
+    if (hl) {   // beta.7 HDR H2: the composite's program stopped at its tone curve (hl_transform), ours alone
+        const ProgParams hp = { vp, vp_bytes, fp, fp_size, fp_ctrl, cube, vol, vtex, layout.mask, bb, ucp, srgb,
+                                0u, 0u, unnorm_mask, shadow_mask, gamma_units, expand_units,
+                                { wpos[0], wpos[1] }, 0, shadow, gamma, expand, (const uint32_t (*)[3])unnorm };
+        return hl_pipeline(k, s, hp, *consts);
+    }
     auto it = s_pipes.find(k);
     if (it != s_pipes.end()) {
         if (it->second.dyn) gpl_swap(k, it->second);   // M9.2g: the whole pipeline, once made, replaces the linked one
@@ -3936,6 +3945,7 @@ std::set<uint32_t> s_pt_frames;          // the frames measured
 uint32_t s_pt_frame = ~0u, s_pt_idx = 0, s_pt_nmeasured = 0;
 bool s_pt_measuring = false;
 uint64_t s_pt_ao = 0;                   // beta.7 G6b: the ambient occlusion's passes
+uint64_t s_pt_hdr = 0;                  // beta.7 HDR H2: the highlights' capture and gain passes
 uint64_t s_pt_other[4] = {};             // the measured frames' other sections: draws (scene, HUD), copies, readbacks, other
 uint64_t s_pt_total = 0;
 std::string s_pt_map;                    // the described frame
@@ -3960,6 +3970,7 @@ void pt_account(uint32_t frame, uint8_t sect, uint64_t d)
     s_pt_total += d;
     if (sect >= 16) { s_pt[sect - 16].n++; s_pt[sect - 16].ns += d; }
     else if (sect == kSectAo) s_pt_ao += d;
+    else if (sect == kSectHdr) s_pt_hdr += d;
     else s_pt_other[sect < 4 ? sect : 3] += d;
 }
 std::string img_desc(const Img* o)
@@ -4512,6 +4523,440 @@ void ao_before_ppfx(Batch& b, const Rec* r)
 }
 
 
+extern const char* const kPresentVs;
+
+// ---- beta.7 HDR H2: the highlights (docs/BETA7_HDR.md section 3) -------------------------------------------------
+// With HDR output on (the runtime's window, or its offscreen test) and Settings > Display > HDR highlights above Off,
+// the scene's highlights go above the paper white. The light comes from the game's own 16-bit float data: the final
+// composite's tone curve -- 1 - 2^(-x) a channel, x its scene value times its exposure (and, in the dungeons'
+// variant, its light falloff), whatever the variant -- is where the game compresses the scene's highlights into the
+// 8-bit picture. So, after the composite:
+//   1. the capture: the composite drawn once more by a variant of its own program, translated on this machine from
+//      the game's and stopped at the tone curve (hl_transform: nothing of the game in our source), writing the scene's
+//      luminance in the curve's own units -- x, Rec. 709's weights of its three channels' inputs: a saturated
+//      mid-tone surface is no highlight -- into a 16-bit float image; and the composite's 8-bit picture copied (the
+//      snapshot);
+//   2. at the present, one pass of ours: below the knee (x 1.5: the castle front's brightest diffuse surfaces lie
+//      under it, measured) the gain is exactly 1; above, the game's own curve given headroom P -- P(1 - e^(-x/P)),
+//      blended in smoothly up to x 4 -- over the game's: the gain the picture is multiplied by. Only where the
+//      finished picture is still the composite's (no HUD, menu or text drawn over it since), or that picture uniformly
+//      darkened (a fade, a dark translucent panel: the highlights dimmed with it): elsewhere 1;
+//   3. the runtime's encode multiplies the game's picture, decoded to linear light, by the gain (rsx_vk_bridge_present_
+//      gain): the game's colours kept, one factor for the three channels; never under the host's overlays.
+// Off, or HDR output off: nothing of it is made or run -- SDR and H1's output exactly as before. The variants'
+// pipelines are made on a thread of their own: until one is ready its frames have no highlights (never a stall).
+extern "C" int rsx_vulkan_backend_hdr_state(void);
+extern "C" float rsx_vulkan_backend_hdr_headroom(void);
+// the strength: 0 off (H1's output), 1 low, 2 medium, 3 high; -1: DOTHEROES_HDR_HIGHLIGHTS at first use
+std::atomic<int> s_hl_level{ -1 };
+int hl_level()
+{
+    int v = s_hl_level.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = getenv("DOTHEROES_HDR_HIGHLIGHTS");
+        const int d = !e || !*e ? 2 : !strcmp(e, "off") ? 0 : !strcmp(e, "low") ? 1 : !strcmp(e, "high") ? 3 : 2;
+        int expect = -1;
+        s_hl_level.compare_exchange_strong(expect, d);
+        v = s_hl_level.load(std::memory_order_relaxed);
+    }
+    return v;
+}
+// each strength's headroom: the highest gain, the asymptote of the shoulder (the game's curve, its white at P)
+float hl_peak(int level)
+{
+    static const float k[4] = { 1.0f, 1.6f, 2.2f, 3.0f };
+    return k[level < 0 ? 0 : level > 3 ? 3 : level];
+}
+const float kHlKnee = 1.5f, kHlKneeEnd = 4.0f;
+bool hl_test_output()
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3RECOMP_VK_HDR_TEST"); on = e && *e; }
+    return on != 0;
+}
+bool hl_active() { return hl_level() > 0 && (rsx_vulkan_backend_hdr_state() != 0 || hl_test_output()); }
+// DOTHEROES_HDR_HIGHLIGHTS_REPEAT=<n> (development, timing): the capture's and the gain's passes recorded n times a
+// frame (the same result each time) -- their GPU cost the difference with n 1, over n - 1
+int hl_repeat()
+{
+    static int n = -1;
+    if (n < 0) { const char* e = getenv("DOTHEROES_HDR_HIGHLIGHTS_REPEAT"); n = e && atoi(e) > 1 ? atoi(e) : 1; }
+    return n;
+}
+
+// The composite's translated program (the decompiler's text: one instruction a line, "{ float4 _v = (float4)(EXPR);
+// ...; REG[N].MASK = _v.MASK; }") stopped at its tone curve: the line saturating 1 - e into the register whose x, y and
+// z each last came from an exp2 -- the curve's 2^(-x) terms, red, green, blue -- with the constant read there 1.0; just
+// before it, a return of the scene's luminance in the curve's units: Rec. 709's weights of -ln 2^(-x) a channel.
+// Exactly one such line, or the program is left as it is (no highlights).
+bool hl_transform(std::string& ps, const rsx_fp_constant_block& c, std::string* why)
+{
+    static const std::regex one_minus(
+        R"(^\s*\{ float4 _v = \(float4\)\(\(-\(\(([hr])\[(\d+)\]\)\.xyzw\)\) \+ \(\(fp_constants\[(\d+)\]\)\.xxxx\)\); )"
+        R"(_v = _rsx_pclamp\(_v, 0\.0, 1\.0\); ([hr])\[(\d+)\]\.xyz = _v\.xyz; \}\s*$)");
+    static const std::regex dest(R"(([hr])\[(\d+)\]\.([xyzw]+) = _v\.[xyzw]+; \}\s*$)");
+    std::vector<std::string> lines;
+    for (size_t a = 0; a <= ps.size();) {
+        size_t z = ps.find('\n', a);
+        if (z == std::string::npos) z = ps.size();
+        lines.push_back(ps.substr(a, z - a));
+        a = z + 1;
+    }
+    int at = -1, found = 0;
+    std::string reg;
+    for (size_t i = 0; i < lines.size(); i++) {
+        std::smatch m;
+        if (!std::regex_match(lines[i], m, one_minus) || m[1] != m[4] || m[2] != m[5]) continue;
+        const uint32_t n = (uint32_t)atoi(m[3].str().c_str());
+        float one = 0.0f;
+        if (n < c.count) memcpy(&one, c.values[n], 4);
+        if (one != 1.0f) continue;
+        bool ok = true;   // x, y, z each last written by an exp2
+        for (char ch : std::string("xyz")) {
+            bool seen = false;
+            for (size_t j = i; j-- > 0 && !seen;) {
+                std::smatch d;
+                if (!std::regex_search(lines[j], d, dest) || d[1] != m[1] || d[2] != m[2] ||
+                    d[3].str().find(ch) == std::string::npos) continue;
+                seen = true;
+                ok = ok && lines[j].find("exp2(") != std::string::npos;
+            }
+            ok = ok && seen;
+        }
+        if (!ok) continue;
+        found++;
+        at = (int)i;
+        reg = m[1].str() + "[" + m[2].str() + "]";
+    }
+    if (found != 1) {
+        if (why) *why = found ? "more than one tone curve" : "no tone curve of the composite's form";
+        return false;
+    }
+    lines.insert(lines.begin() + at, "    return float4(-(0.2126 * log(max(" + reg + ".x, 1e-7)) + 0.7152 * log(max(" + reg +
+                                     ".y, 1e-7)) + 0.0722 * log(max(" + reg + ".z, 1e-7))), 0.0, 0.0, 1.0);");
+    ps.clear();
+    for (size_t i = 0; i < lines.size(); i++) ps += lines[i] + (i + 1 < lines.size() ? "\n" : "");
+    return true;
+}
+
+struct HlJob { uint64_t key; PipeState s; std::string vs, ps; };
+std::mutex s_hlp_mu;
+std::condition_variable s_hlp_cv;
+std::deque<HlJob> s_hlp_jobs;
+std::unordered_map<uint64_t, int> s_hlp_state;          // 1 being made, 2 made, -1 failed (s_hlp_mu)
+std::unordered_map<uint64_t, VkPipeline> s_hlp_made;    // (s_hlp_mu)
+std::unordered_map<uint64_t, Pipe> s_hlp;               // the render thread's: taken over once made
+void hl_worker()
+{
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+    std::vector<uint32_t> words(262144);
+    auto module = [&](const std::string& text, int stage) -> VkShaderModule {
+        uint32_t nw = 0;
+        char log[64];
+        if (rsx_hlsl_to_spirv(text.c_str(), stage, words.data(), (uint32_t)words.size(), &nw, log, sizeof log) || !nw)
+            return VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo ci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+        ci.codeSize = nw * 4u; ci.pCode = words.data();
+        VkShaderModule m = VK_NULL_HANDLE;
+        F.vkCreateShaderModule(D.device, &ci, nullptr, &m);
+        return m;
+    };
+    for (;;) {
+        HlJob j;
+        {
+            std::unique_lock<std::mutex> lk(s_hlp_mu);
+            s_hlp_cv.wait(lk, [] { return !s_hlp_jobs.empty(); });
+            j = std::move(s_hlp_jobs.front());
+            s_hlp_jobs.pop_front();
+        }
+        VkShaderModule vsm = module(j.vs, RSX_SHADER_STAGE_VERTEX), fsm = module(j.ps, RSX_SHADER_STAGE_FRAGMENT);
+        VkPipeline p = VK_NULL_HANDLE;
+        if (vsm && fsm && make_pipeline(j.s, vsm, fsm, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+        if (vsm) F.vkDestroyShaderModule(D.device, vsm, nullptr);
+        if (fsm) F.vkDestroyShaderModule(D.device, fsm, nullptr);
+        std::lock_guard<std::mutex> lk(s_hlp_mu);
+        s_hlp_state[j.key] = p ? 2 : -1;
+        if (p) s_hlp_made[j.key] = p;
+    }
+}
+const Pipe* hl_pipeline(uint64_t k, const PipeState& s0, const ProgParams& pp, const rsx_fp_constant_block& consts)
+{
+    auto it = s_hlp.find(k);
+    if (it != s_hlp.end()) return it->second.p ? &it->second : nullptr;
+    {
+        std::lock_guard<std::mutex> g(s_hlp_mu);
+        auto st = s_hlp_state.find(k);
+        if (st != s_hlp_state.end()) {
+            if (st->second == 1) return nullptr;   // still being made: this frame without highlights
+            Pipe& P = s_hlp[k];
+            P.p = st->second == 2 ? s_hlp_made[k] : VK_NULL_HANDLE;
+            P.nconst = consts.count;
+            if (!P.p) report_add("render: HDR highlights: a composite's variant could not be made -- no highlights there");
+            return P.p ? &P : nullptr;
+        }
+    }
+    std::string vs, ps, why;
+    uint32_t nconst = 0;
+    if (!programs_text(pp, vs, ps, &nconst) || nconst != consts.count || !hl_transform(ps, consts, &why)) {
+        s_hlp[k].p = VK_NULL_HANDLE;
+        char line[200];
+        snprintf(line, sizeof line, "render: HDR highlights: a composite's program not used (%s) -- no highlights there",
+                 why.empty() ? "not translated" : why.c_str());
+        report_add(line);
+        return nullptr;
+    }
+    static bool started = false;
+    if (!started) { started = true; std::thread(hl_worker).detach(); }
+    PipeState s = s0;
+    s.nconst = nconst;
+    std::lock_guard<std::mutex> g(s_hlp_mu);
+    s_hlp_state[k] = 1;
+    s_hlp_jobs.push_back({ k, s, std::move(vs), std::move(ps) });
+    s_hlp_cv.notify_one();
+    return nullptr;
+}
+
+// the images: the capture's 2^(-x) term and the snapshot at the display buffer's size, the gain handed to the runtime;
+// those let go kept until no present can still read them
+struct Hl {
+    Img* e = nullptr; Img* snap = nullptr; Img* gain = nullptr;
+    const Img* db = nullptr; uint32_t frame = ~0u;
+    std::vector<std::pair<Img*, uint64_t>> old;
+    uint64_t presents = 0, captures = 0, gained = 0;
+    int said = 0;   // the strength last said in the log (0: off -- an SDR session says nothing)
+    float said_peak = 0.0f;
+} s_hl;
+void hl_let_go(Img*& o)
+{
+    if (o) s_hl.old.push_back({ o, s_hl.presents });
+    o = nullptr;
+}
+void hl_release_old(bool all)
+{
+    for (size_t i = 0; i < s_hl.old.size();)
+        if (all || s_hl.presents >= s_hl.old[i].second + 3) {
+            s_retired.push_back(s_hl.old[i].first);
+            stats().n_retired++;
+            s_hl.old[i] = s_hl.old.back();
+            s_hl.old.pop_back();
+        } else i++;
+}
+
+// 1: after the final composite (a post-effects draw into the frame's 8-bit target, sampling a 16-bit float one)
+void hl_capture(Batch& b, const Rec* r, Img* t, Img* const* srcs, uint32_t sampled, const rsx_vertex_layout_plan& layout,
+                VkDescriptorSet set, VkDeviceSize o_v, VkDeviceSize o_i, uint32_t n_draw, const VkViewport& v,
+                const VkRect2D& sc)
+{
+    if (t->fmt != VK_FORMAT_R8G8B8A8_UNORM || t->gw != s_frame_gw || t->gh != s_frame_gh || !hl_active()) return;
+    bool fp16 = false;
+    for (uint32_t u = 0; u < 16; u++)
+        fp16 = fp16 || ((sampled >> u & 1) && srcs[u] && srcs[u]->fmt == VK_FORMAT_R16G16B16A16_SFLOAT);
+    if (!fp16) return;
+    rsx_fp_constant_block fc;
+    const Pipe* P = pipeline(r, layout, VK_FORMAT_R16_SFLOAT, &fc, false, true);
+    if (!P) return;
+    if (!s_hl.e || s_hl.e->w != t->w || s_hl.e->h != t->h) {
+        hl_let_go(s_hl.e); hl_let_go(s_hl.snap); hl_let_go(s_hl.gain);
+        s_hl.e = make_image(VK_FORMAT_R16_SFLOAT, t->w, t->h, 1, 2, true);
+        s_hl.snap = make_image(VK_FORMAT_R8G8B8A8_UNORM, t->w, t->h, 1, 4, false);
+        s_hl.gain = make_image(VK_FORMAT_R16_SFLOAT, t->w, t->h, 1, 2, true);
+        if (!s_hl.e || !s_hl.snap || !s_hl.gain) { hl_let_go(s_hl.e); hl_let_go(s_hl.snap); hl_let_go(s_hl.gain); return; }
+        for (Img* o : { s_hl.e, s_hl.snap, s_hl.gain }) { o->gw = t->gw; o->gh = t->gh; o->sc = t->sc; }
+    }
+    for (int rep = hl_repeat(); rep > 0; rep--) {
+    access(b.cb, t, kCopySrc);
+    access(b.cb, s_hl.snap, kCopyDst);
+    VkImageCopy c = {};
+    c.srcSubresource = c.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    c.extent = { t->w, t->h, 1 };
+    F.vkCmdCopyImage(b.cb, t->img, layout_of(t), s_hl.snap->img, layout_of(s_hl.snap), 1, &c);
+    s_hl.snap->written = 1;
+    access(b.cb, s_hl.e, kAttach);
+    VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rbi.renderPass = render_pass(VK_FORMAT_R16_SFLOAT); rbi.framebuffer = framebuffer(s_hl.e);
+    rbi.renderArea = { { 0, 0 }, { s_hl.e->w, s_hl.e->h } };
+    F.vkCmdBeginRenderPass(b.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    F.vkCmdBindPipeline(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, P->p);
+    F.vkCmdSetViewport(b.cb, 0, 1, &v);
+    F.vkCmdSetScissor(b.cb, 0, 1, &sc);
+    F.vkCmdSetStencilReference(b.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    F.vkCmdSetDepthBias(b.cb, 0.0f, 0.0f, 0.0f);
+    const float bc[4] = { 0, 0, 0, 0 };
+    F.vkCmdSetBlendConstants(b.cb, bc);
+    F.vkCmdBindDescriptorSets(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pl, 0, 1, &set, 0, nullptr);
+    F.vkCmdBindVertexBuffers(b.cb, 0, 1, &b.up.b, &o_v);
+    F.vkCmdBindIndexBuffer(b.cb, b.up.b, o_i, VK_INDEX_TYPE_UINT32);
+    F.vkCmdDrawIndexed(b.cb, n_draw, 1, 0, 0, 0);
+    F.vkCmdEndRenderPass(b.cb);
+    mark(b, kSectHdr);
+    s_hl.e->written = 1;
+    }
+    s_hl.db = t;
+    s_hl.frame = r->frame;
+    s_hl.captures++;
+}
+
+// 2: the gain, at the present (the HUD drawn): the knee, the shoulder, the finished picture compared with the snapshot
+const char* const kHlGainPs =
+    "Texture2D    rsx_tex[16] : register(t0);\n"
+    "SamplerState rsx_samp[16] : register(s0);\n"
+    "cbuffer PSConstants : register(b1) { float4 fp_constants[1]; float4 fp_alpha; };\n"
+    "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+    "float4 main(VO i) : SV_TARGET0 {\n"
+    "    const int3 p = int3((int2)i.pos.xy, 0);\n"
+    "    const float P = fp_constants[0].x, k0 = fp_constants[0].y, k1 = fp_constants[0].z;\n"
+    "    const float x = rsx_tex[0].Load(p).r;\n"   // the tone curve's input: the scene's luminance in its units
+    "    if (x <= k0) return float4(1.0, 0.0, 0.0, 1.0);\n"
+    "    const float t = 1.0 - exp(-x), tp = P * (1.0 - exp(-x / P));\n"
+    "    const float g = k0 < 0.0 ? P : (t + (tp - t) * smoothstep(k0, k1, x)) / t;\n"
+    "    const float3 s = rsx_tex[1].Load(p).rgb, d = rsx_tex[2].Load(p).rgb;\n"
+    "    bool keep = all(abs(d - s) <= 0.5 / 255.0);\n"   // nothing drawn over the composite here
+    "    const float sm = max(s.r, max(s.g, s.b)), dm = max(d.r, max(d.g, d.b));\n"
+    "    if (!keep && sm > 16.0 / 255.0 && dm <= sm) keep = all(abs(d - s * (dm / sm)) <= 1.5 / 255.0);\n"   // a fade
+    "    return float4(keep ? g : 1.0, 0.0, 0.0, 1.0);\n"
+    "}\n";
+VkPipeline s_hl_gain_pipe = VK_NULL_HANDLE;
+bool s_hl_gain_failed = false;
+VkPipeline hl_gain_pipeline()
+{
+    if (s_hl_gain_pipe || s_hl_gain_failed) return s_hl_gain_pipe;
+    VkShaderModule vsm = spirv_module(kPresentVs, RSX_SHADER_STAGE_VERTEX);
+    VkShaderModule fsm = spirv_module(kHlGainPs, RSX_SHADER_STAGE_FRAGMENT);
+    PipeState ps = {};
+    ps.kind = kPipeAsp; ps.rt = (uint32_t)VK_FORMAT_R16_SFLOAT; ps.df = (uint32_t)VK_FORMAT_UNDEFINED;
+    ps.color_mask = 0xFFFFFFFFu;
+    if (!vsm || !fsm || make_pipeline(ps, vsm, fsm, &s_hl_gain_pipe) != VK_SUCCESS || !s_hl_gain_pipe) {
+        s_hl_gain_failed = true; s_hl_gain_pipe = VK_NULL_HANDLE;
+        report_add("render: HDR highlights: the gain pass could not be made -- no highlights");
+    }
+    return s_hl_gain_pipe;
+}
+void hl_present(Batch& b, const Rec* r, Img* t, uint32_t fnw, uint32_t fnh)
+{
+    s_hl.presents++;
+    const bool on = hl_active();
+    const int level = on ? hl_level() : 0;
+    float P = hl_peak(level);
+    const float room = rsx_vulkan_backend_hdr_headroom();   // the display's peak over the paper white, 0: unknown
+    if (room > 0.0f && P > room) P = room > 1.0f ? room : 1.0f;
+    const int eff = on && P > 1.0f ? level : 0;   // what the setting does now (frames without a composite aside)
+    if (s_hl.said != eff || (eff && P != s_hl.said_peak)) {
+        char line[200];
+        snprintf(line, sizeof line, "render: HDR highlights %s (strength %d, highest gain %.2f)", eff ? "on" : "off",
+                 eff, eff ? P : 1.0f);
+        report_add(line);
+        fprintf(stderr, "[ppfx] %s\n", line);
+        s_hl.said = eff;
+        s_hl.said_peak = P;
+    }
+    const bool now = eff && s_hl.db == t && s_hl.frame == r->frame && s_hl.e && s_hl.gain && hl_gain_pipeline();
+    if (!now) {
+        rsx_vk_bridge_present_gain(VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, 0.0f, 0.0f, 1.0f);
+        if (!on) { hl_let_go(s_hl.e); hl_let_go(s_hl.snap); hl_let_go(s_hl.gain); s_hl.db = nullptr; }
+        hl_release_old(false);
+        return;
+    }
+    hl_release_old(false);
+    Img* g = s_hl.gain;
+    static int flat = -1;   // DOTHEROES_HDR_HIGHLIGHTS_TEST=flat (tests): the highest gain wherever it may apply at all
+    if (flat < 0) { const char* e = getenv("DOTHEROES_HDR_HIGHLIGHTS_TEST"); flat = e && !strcmp(e, "flat"); }
+    const float c[8] = { P, flat ? -1.0f : kHlKnee, kHlKneeEnd, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    const VkDeviceSize o = upload(b, c, sizeof c);
+    if (o == ~(VkDeviceSize)0 || b.sets >= kSets) {
+        rsx_vk_bridge_present_gain(VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, 0, 0, 1);
+        return;
+    }
+    VkDescriptorSetAllocateInfo dai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    dai.descriptorPool = b.dp; dai.descriptorSetCount = 1; dai.pSetLayouts = &s_dsl;
+    VkDescriptorSet set;
+    if (F.vkAllocateDescriptorSets(D.device, &dai, &set) != VK_SUCCESS) {
+        rsx_vk_bridge_present_gain(VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, 0, 0, 1);
+        return;
+    }
+    b.sets++;
+    VkDescriptorImageInfo ii[16], si[16];
+    Img* srcs[16] = {};
+    for (uint32_t u = 0; u < 16; u++) {
+        ii[u] = { VK_NULL_HANDLE, s_dummy->view, sampled_layout() };
+        si[u] = { s_dummy_smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+    }
+    Img* in[3] = { s_hl.e, s_hl.snap, t };
+    for (int u = 0; u < 3; u++) { ii[u].imageView = in[u]->view; srcs[u] = in[u]; access(b.cb, in[u], kSampled); }
+    VkDescriptorBufferInfo bi[2] = { { b.up.b, o, sizeof c }, { b.up.b, o, sizeof c } };
+    write_set(set, bi, ii, si, srcs);
+    for (int rep = hl_repeat(); rep > 0; rep--) {
+    for (int u = 0; u < 3; u++) access(b.cb, in[u], kSampled);
+    access(b.cb, g, kAttach);
+    VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rbi.renderPass = render_pass(VK_FORMAT_R16_SFLOAT); rbi.framebuffer = framebuffer(g);
+    rbi.renderArea = { { 0, 0 }, { g->w, g->h } };
+    F.vkCmdBeginRenderPass(b.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    F.vkCmdBindPipeline(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_hl_gain_pipe);
+    VkViewport v = { 0.0f, 0.0f, (float)g->w, (float)g->h, 0.0f, 1.0f };
+    F.vkCmdSetViewport(b.cb, 0, 1, &v);
+    VkRect2D sc = { { 0, 0 }, { g->w, g->h } };
+    F.vkCmdSetScissor(b.cb, 0, 1, &sc);
+    F.vkCmdSetStencilReference(b.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    F.vkCmdSetDepthBias(b.cb, 0.0f, 0.0f, 0.0f);
+    const float bc[4] = { 0, 0, 0, 0 };
+    F.vkCmdSetBlendConstants(b.cb, bc);
+    F.vkCmdBindDescriptorSets(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pl, 0, 1, &set, 0, nullptr);
+    F.vkCmdBindVertexBuffers(b.cb, 0, 1, &b.up.b, &o);
+    F.vkCmdDraw(b.cb, 3, 1, 0, 0);
+    F.vkCmdEndRenderPass(b.cb);
+    mark(b, kSectHdr);
+    g->written = 1;
+    }
+    access(b.cb, g, kSampled);   // the layout the runtime's encode reads it in
+    rsx_vk_bridge_present_gain(g->view, layout_of(g), (float)fnw / (float)g->w, (float)fnh / (float)g->h, P);
+    s_hl.gained++;
+}
+
+// beta.7 HDR H2 (development): DOTHEROES_HDR_CENSUS=<file> -- every post-effects draw into an 8-bit frame-size target
+// that samples a 16-bit float target (the final composite) noted: its program (hash, structure), the units it samples
+// and its constants, at first sight of each program and whenever its constants change (up to 40 sets a program). The
+// game's own figures: read on this machine, never kept in git.
+void hdr_census(const Rec* r, const Img* t, Img* const* srcs, uint32_t sampled, const rsx_fp_constant_block& fc)
+{
+    static FILE* f = nullptr;
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DOTHEROES_HDR_CENSUS"); on = e && *e && (f = fopen(e, "ab")) != nullptr; }
+    if (!on || !r->fp || t->fmt != VK_FORMAT_R8G8B8A8_UNORM) return;
+    bool fp16 = false;
+    for (uint32_t u = 0; u < 16; u++) fp16 = fp16 || (srcs[u] && srcs[u]->fmt == VK_FORMAT_R16G16B16A16_SFLOAT);
+    if (!fp16) return;
+    static std::map<uint64_t, std::set<uint64_t>> seen;
+    const uint64_t ch = fnv(fc.values, fc.count * 16u, 1469598103934665603ull);
+    std::set<uint64_t>& s = seen[r->fp->hash];
+    if (s.count(ch) || s.size() >= 40) return;
+    s.insert(ch);
+    std::string line;
+    char b[200];
+    snprintf(b, sizeof b, "composite frame %u t %.3f fp %016llX struct %016llX target %ux%u (guest %ux%u) set %zu units",
+             r->frame, now_ns() / 1e9, (unsigned long long)r->fp->hash,
+             (unsigned long long)rsx_fp_structural_hash(r->fp->bytes.data(), (uint32_t)r->fp->bytes.size(), 0),
+             t->w, t->h, t->gw, t->gh, s.size());
+    line = b;
+    for (uint32_t u = 0; u < 16; u++)
+        if ((sampled >> u & 1) && srcs[u]) {
+            snprintf(b, sizeof b, " u%u:%s:%ux%u", u, srcs[u]->fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? "f16" : "8",
+                     srcs[u]->w, srcs[u]->h);
+            line += b;
+        }
+    snprintf(b, sizeof b, " consts %u:", fc.count);
+    line += b;
+    for (uint32_t i = 0; i < fc.count; i++) {
+        float v[4];
+        memcpy(v, fc.values[i], 16);
+        snprintf(b, sizeof b, " c%u=(%g,%g,%g,%g)", i, v[0], v[1], v[2], v[3]);
+        line += b;
+    }
+    fprintf(f, "%s\n", line.c_str());
+    fflush(f);
+}
+
 void draw(const Rec* r)
 {
     Batch& b = batch(r->frame);
@@ -4778,6 +5223,8 @@ void draw(const Rec* r)
         }
     }
     t->written = 1;
+    hdr_census(r, t, srcs, sampled, fc);   // beta.7 HDR H2 (development)
+    if (!is_dof) hl_capture(b, r, t, srcs, sampled, layout, set, o_v, o_i, n_draw, v, s);   // beta.7 HDR H2
     b.records++;
     stats().n_draws++;
     frame_note(r, W, H);
@@ -7017,6 +7464,7 @@ int present_filter_blit()
     if (on < 0) { const char* e = getenv("DOTHEROES_PRESENT_FILTER"); on = e && !strcmp(e, "blit"); }
     return on;
 }
+extern const char* const kPresentVs;
 const char* const kPresentVs =
     "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
     "VO main(uint id : SV_VertexID) {\n"
@@ -7173,6 +7621,7 @@ void present_native(const Rec* r)
     if (t && t->written && !rsx_vk_bridge_present_prepare_sized(&target, rw, rh, &tw, &th)) {
         Batch& b = batch(r->frame);
         wait_for(b, r);
+        hl_present(b, r, t, fnw, fnh);   // beta.7 HDR H2: the highlights' gain for this frame, or none
         access(b.cb, t, kCopySrc);
         VkImageMemoryBarrier ib = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
         ib.srcAccessMask = 0; ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -8096,9 +8545,9 @@ void passtime_report(FILE* f)
     uint64_t ppfx = 0;
     for (int i = 0; i < kPtMax; i++) ppfx += s_pt[i].ns;
     fprintf(f, "passtime frames %zu gpu_us_per_frame %.1f: ppfx %.1f, other draws (scene, HUD) %.1f, copies %.1f, "
-               "readbacks %.1f, other %.1f, ao %.1f; area copies made %llu\n", nf, s_pt_total / 1e3 / nf, ppfx / 1e3 / nf,
-            s_pt_other[0] / 1e3 / nf, s_pt_other[1] / 1e3 / nf, s_pt_other[2] / 1e3 / nf, s_pt_other[3] / 1e3 / nf,
-            s_pt_ao / 1e3 / nf, (unsigned long long)s_area_made);
+               "readbacks %.1f, other %.1f, ao %.1f, hdr %.1f; area copies made %llu\n", nf, s_pt_total / 1e3 / nf,
+            ppfx / 1e3 / nf, s_pt_other[0] / 1e3 / nf, s_pt_other[1] / 1e3 / nf, s_pt_other[2] / 1e3 / nf,
+            s_pt_other[3] / 1e3 / nf, s_pt_ao / 1e3 / nf, s_pt_hdr / 1e3 / nf, (unsigned long long)s_area_made);
     for (int i = 0; i < kPtMax; i++)
         if (s_pt[i].n)
             fprintf(f, "passtime pass %d n %llu mean_us %.2f %s\n", i, (unsigned long long)s_pt[i].n,
@@ -8109,6 +8558,12 @@ void passtime_report(FILE* f)
 
 // beta.7 G5: the sampler census (DOTHEROES_PPFX_SAMPLER_CENSUS)
 namespace ppfx {
+void hl_report(FILE* f)   // beta.7 HDR H2
+{
+    if (!s_hl.captures && !s_hl.said) return;
+    fprintf(f, "native hdr_highlights captures %llu presents %llu with_gain %llu\n", (unsigned long long)s_hl.captures,
+            (unsigned long long)s_hl.presents, (unsigned long long)s_hl.gained);
+}
 void ao_report(FILE* f)
 {
     if (!ao_on() && !s_ao.runs && !s_ao_switches) return;
@@ -8174,6 +8629,9 @@ extern "C" void dotheroes_set_shadow_detail(int high)
     ppfx::shadow_factor();   // the start's value read first
     if (ppfx::s_shadow_detail.exchange(v, std::memory_order_relaxed) != v) ppfx::s_shadow_switches++;
 }
+// beta.7 HDR H2: Settings > Display > HDR highlights (0 off: H1's output; 1 low, 2 medium, 3 high), live
+extern "C" void dotheroes_set_hdr_highlights(int level) { ppfx::s_hl_level.store(level < 0 ? 0 : level > 3 ? 3 : level); }
+
 extern "C" void dotheroes_set_ambient_occlusion(int on)
 {
     const int v = on ? ppfx::kAoOn : 0;
