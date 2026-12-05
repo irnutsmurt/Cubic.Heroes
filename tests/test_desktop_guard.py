@@ -83,6 +83,25 @@ class DesktopGuardTest(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
 
+    @unittest.skipIf(g.WIN, "Linux: display sockets")
+    def test_watch_private_socket_allowed_only(self):   # Watch(private=...): only the runner's own server allowed
+        private = "/tmp/.X11-unix/X123"
+        for seen, ends in (([("x11", private)], False), ([("x11", "@" + private)], False),
+                           ([("x11", private), ("x11", "/tmp/.X11-unix/X0")], True),
+                           ([("wayland", "/run/x/wayland-0")], True)):
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.6)"])
+            real = g.display_connections
+            g.display_connections = lambda pid, seen=seen, proc=proc: seen if pid == proc.pid else []
+            try:
+                w = g.Watch(proc, every=0.05, private=[private])
+                w._run()   # on this thread: returns when the process ends, or ends it
+                self.assertEqual(w.violation is not None, ends, seen)
+            finally:
+                g.display_connections = real
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=10)
+
     def test_watch_leaves_a_windowless_process(self):
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.6)"])
         w = g.Watch(proc, every=0.05)

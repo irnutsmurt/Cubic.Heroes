@@ -212,11 +212,61 @@ def visible_windows(pid):
     return out
 
 
-class Watch:
-    """Ends a process that shows a window while no on-screen run is approved. `violation` says what was seen."""
+class PrivateX11:
+    """Linux: a runner's own X server (Xvfb), never the desktop -- for a test that must reach X11 itself (the
+    launcher's GLX path, tests/launcher_glx_fallback.py). Its display number chosen by Xvfb (-displayfd), no TCP;
+    stopped on leaving the `with`, whatever happened. `display` (":N") and `socket` (its socket's path) for
+    private_x11_env and Watch(private=...)."""
 
-    def __init__(self, proc, label="the game", every=0.25):
+    def __init__(self, size="1280x800"):
+        self.size, self.proc, self.display, self.socket = size, None, None, None
+
+    def __enter__(self):
+        r, w = os.pipe()
+        self.proc = subprocess.Popen(["Xvfb", "-displayfd", str(w), "-screen", "0", self.size + "x24", "-nolisten", "tcp"],
+                                     pass_fds=(w,), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, start_new_session=True)
+        os.close(w)
+        with os.fdopen(r) as f:
+            n = f.readline().strip()
+        if not n.isdigit():
+            self.__exit__(None, None, None)
+            raise RuntimeError("Xvfb did not start")
+        self.display, self.socket = ":" + n, "/tmp/.X11-unix/X" + n
+        return self
+
+    def __exit__(self, *exc):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        return False
+
+
+def private_x11_env(env, server):
+    """The launcher on a runner's own X server (PrivateX11): launcher_env's environment (hidden; no desktop display
+    reachable: Wayland taken away), then only DISPLAY pointed at the private server, and SDL's x11 driver asked for.
+    Its Watch is given the server's socket as private; any other display connection still ends the run."""
+    launcher_env(env)
+    env.pop("CUBIC_NAV_SHOW", None)
+    env["CUBIC_NAV_HIDDEN"] = "1"
+    no_display(env)
+    env["DISPLAY"] = server.display
+    env["SDL_VIDEODRIVER"] = "x11"
+    return env
+
+
+class Watch:
+    """Ends a process that shows a window while no on-screen run is approved. `violation` says what was seen.
+    private: display sockets the runner started itself (PrivateX11's), not the desktop's: a connection to one of
+    those is allowed."""
+
+    def __init__(self, proc, label="the game", every=0.25, private=()):
         self.proc, self.label, self.every = proc, label, every
+        self.private = {p.lstrip("@") for p in private}
         self.violation = None
         self._stop = threading.Event()
         self._t = threading.Thread(target=self._run, daemon=True)
@@ -241,7 +291,7 @@ class Watch:
                 what = seen and f"showed a window ({seen[0][0]} {seen[0][2]}x{seen[0][3]})"
             else:
                 try:
-                    seen = display_connections(self.proc.pid)
+                    seen = [c for c in display_connections(self.proc.pid) if c[1].lstrip("@") not in self.private]
                     what = seen and f"connected to a display server ({seen[0][0]}: {seen[0][1]})"
                 except DisplayUncheckable as e:
                     seen, what = True, f"could not be checked ({e})"
