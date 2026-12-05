@@ -181,7 +181,7 @@ equals SDR-match (delta E ITP under 1, every HDR10 code within one); HDR10 and s
 never builds a game pipeline (the encode's are our own two); at most 0.2 ms on the RTX 3070 at 4K; with HDR off the
 frame is unchanged; the owner's on-screen check on the HDR display.
 
-## 3. H2: HDR highlights (implemented; played by the owner, Medium the default)
+## 3. H2: HDR highlights (accepted by the owner, 2026-12-05; Medium the default)
 
 The owner's order (2026-12-03, after accepting H1): highlights above the paper white from the game's own 16-bit float
 data -- sunlight, fire, magic, reflections and bloom where the rendering supports them -- never by brightening the
@@ -411,7 +411,7 @@ of field at 0 is what sharpens them.
 
 ### 3.6 For the owner's review
 
-**Default:** HDR highlights **Medium** (provisional, the owner's word: High is not to be the default).
+**Default:** HDR highlights **Medium** (the owner's decision; High is not the default).
 
 **Known limitations:**
 - The highlights' strength sets the headroom of the brightest highlights only; the knee is fixed (x 1.5): scenes with
@@ -428,8 +428,9 @@ of field at 0 is what sharpens them.
 
 ### 3.7 Status
 
-Implemented and checked on beta7-hdr; nothing merged into main, nothing published. The owner played the test build
-("subtle but awesome where noticeable"); Medium stays the default. The owner's remaining question, the water glints
+Implemented and checked on beta7-hdr; merged into beta7 on the owner's approval (2026-12-05) for the beta.7
+candidate; nothing merged into main, nothing published. The owner played the test build; Medium stays the
+default. The owner's remaining question, the water glints
 with HDR off, is answered in 3.4 (faithful at default settings, confirmed on the played build). The Linux instance's
 part (SDR unchanged, Mesa/RADV, the Vega 8's cost, 0188's build and detection) is complete; HDR display validation on
 Linux is unavailable on its SDR-only hardware, not a failed test.
