@@ -101,6 +101,8 @@
 #include "ps3emu/guest_pause.h"   /* M10.2: the game held by its host */
 #include "../program_addrs.h"   /* PA_RT(): v1.00's addresses of the game, for the program this build is of */
 extern "C" void rsx_vulkan_cache_save(void);   // libs/video/rsx_vulkan_backend.h
+// beta.7: automatic Windows HDR put back (ps3recomp 0189); weak: a runtime without it
+extern "C" void rsx_vulkan_backend_hdr_release(const char* because) __attribute__((weak));
 
 extern "C" void spurs_snap_write_file(const char* path);
 extern "C" void rsx_frame_trace_arm(void);   // cellGcmSys.c (ps3recomp 0110): RSX_FRAME_TRACE=arm:..
@@ -722,6 +724,9 @@ extern "C" void dotheroes_end(int code)
     static std::atomic<int> once{0};
     if (once.exchange(1))
         for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+    // beta.7: what the game switched of Windows' HDR put back first (exit()'s handlers do not run here); its
+    // watchdog does it after a crash
+    if (rsx_vulkan_backend_hdr_release) rsx_vulkan_backend_hdr_release("the game ended");
     if (__atomic_load_n(&g_ps3_osd_log.on, __ATOMIC_ACQUIRE) == 1) ps3_osd_log_write();
     if (__atomic_load_n(&g_ps3_ft.on, __ATOMIC_ACQUIRE) == 2) ps3_ft_dump();
     rsx_vulkan_cache_save();   // the shader cache's pipelines (a no-op without one)

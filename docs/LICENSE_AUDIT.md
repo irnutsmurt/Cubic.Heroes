@@ -325,6 +325,7 @@
 | `patches/ps3recomp/0186-rsx_vulkan_backend-the-HDR-output-s-paper-white-said.patch` | INDEP | keep |
 | `patches/ps3recomp/0187-rsx_vulkan_backend-HDR-highlights-a-native-renderer-.patch` | INDEP | keep |
 | `patches/ps3recomp/0188-rsx_vulkan_backend-HDR-off-Windows-the-display-s-EDI.patch` | INDEP | keep |
+| `patches/ps3recomp/0189-rsx_vulkan_backend-automatic-Windows-HDR-switched-on.patch` | INDEP | keep |
 | `port/CMakeLists.txt` | INDEP | keep |
 | `port/LICENSE.ps3recomp` | THIRD | keep: licence file beside it; listed in the README |
 | `port/assets/ui/DejaVuSans.ttf` | THIRD | keep: licence file beside it; listed in the README |
@@ -463,6 +464,7 @@
 | `tests/fs_case_check.py` | INDEP | keep |
 | `tests/geom_newkeys.py` | INDEP | keep |
 | `tests/hand_upgrade_check.py` | INDEP | keep |
+| `tests/hdr_auto_switch_check.py` | INDEP | keep |
 | `tests/hdr_compare.py` | INDEP | keep |
 | `tests/hdr_display_move_check.py` | INDEP | keep |
 | `tests/hdr_encode_check.py` | INDEP | keep |

@@ -25,6 +25,17 @@ The settings UI itself is not designed here.
 - **The monitor's mode is never changed**: not its refresh rate, not its
   resolution. Nothing calls ChangeDisplaySettings or SetDisplayConfig, or
   asks SDL for a display mode other than the current one.
+  - **The one exception (the owner's approval, 2026-12-05): Windows' HDR.**
+    With the game's HDR on, the game switches Windows' HDR on for the
+    HDR-capable display its window is on, and back off when it ends, when
+    HDR is turned off in the game, or when the window moves to another
+    display -- only what it switched itself: a display already in HDR is
+    left alone, and a change the player makes in Windows' settings while
+    the game runs is kept. A crash or a forced end is put back by a small
+    watchdog (the game's own program, started beside it). Windows only;
+    the switch is DisplayConfigSetDeviceInfo's HDR state, the same as
+    Settings > Display > Use HDR, never the display's mode. docs/BETA7_HDR.md
+    section 4.
 - **A setting never changes gameplay.**
   - The game's timers, movement and physics follow time, not frames
     (docs/NATIVE_R8.md section 3; tested at 30, 60, about 120, 144 and

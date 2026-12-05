@@ -4961,9 +4961,10 @@ static void page_settings()
     ImGui::PopStyleVar();
     for (size_t i = 0; i < g_st.settings["problems"].size(); i++)
         text_col(col::warm, "%s", g_st.settings["problems"][i].str().c_str());
-    // beta.7 HDR: what "On" waits for -- Windows' own HDR switch there; elsewhere a display that declares HDR
+    // beta.7 HDR: what "On" does -- on Windows it turns Windows' HDR on for the game's display while the game runs
+    // (and back off after); elsewhere it is used on a display that declares HDR
 #ifdef _WIN32
-    static const char* const kHdrOnLabel = "On (when Windows HDR is on)";
+    static const char* const kHdrOnLabel = "On (turns Windows HDR on)";
 #else
     static const char* const kHdrOnLabel = "On (on an HDR display)";
 #endif

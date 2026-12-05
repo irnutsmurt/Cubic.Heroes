@@ -1,0 +1,1349 @@
+From 9c4dcc1a4d3f91b72289766484e6e50f1198a658 Mon Sep 17 00:00:00 2001
+From: giteaguy <73799093+irnutsmurt@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 10:34:35 -0800
+Subject: [PATCH] rsx_vulkan_backend: automatic Windows HDR -- switched on for
+ the window's display while the game's HDR is on, and put back (beta.7)
+
+With HDR asked (mode 1) and the window shown, Windows' HDR is switched on for the display the window is on when that
+display can show HDR and its HDR is off, and switched back off when the game's HDR is turned off, when the window has
+moved to another display (after 1.5 s there), and when the game ends -- only what the game switched: a display already
+in HDR is left alone, and a display the player switches off in Windows' settings while the game runs is left off
+(not switched on again until the game's HDR is turned off and on). A display that cannot show HDR, a switch Windows
+refuses or one not seen within 6 s: SDR, said once in the log.
+
+- libs/video/rsx_hdr_switch.h: the rules, platform-free, over callbacks (query, set, record, name, log, changed);
+  tests/test_rsx_hdr_switch.c runs them on a fake display layer (16 scenarios; ctest rsx_hdr_switch).
+- libs/video/rsx_hdr_switch_win.c (Windows only; an empty unit elsewhere): DisplayConfig on a thread of its own --
+  the display from MonitorFromWindow and its GDI name, known by its monitor's device path; capability from
+  GET_ADVANCED_COLOR_INFO_2 where Windows has it (else GET_ADVANCED_COLOR_INFO, wide-colour-only displays excluded);
+  the switch SET_HDR_STATE where Windows has it, else SET_ADVANCED_COLOR_STATE (Settings > Display > Use HDR; no
+  administrator rights). The record (PS3RECOMP_VK_HDR_RECORD) names the displays switched on, written before each
+  switch, removed when none is left. The watchdog: the host's own program (`--hdr-watch-start` starts
+  `--hdr-watch` outside the game's process tree, out of its job where allowed) waits on the game's process and puts
+  back what the record still names when the game is gone, then ends (PS3RECOMP_VK_HDR_WATCH_LOG); the game holds no
+  switch without one running, and starts another if it ends early. A record left by an ended session is put back at
+  the next start. PS3RECOMP_VK_HDR_AUTO=0 turns it off; no record path, a hidden window: nothing switched.
+- rsx_vulkan_backend.c/.h: the message pump says where the window is and whether HDR is asked; a switch makes the
+  output look again at once; the window's end puts back; rsx_vulkan_backend_hdr_watch (the watchdog's main) and
+  rsx_vulkan_backend_hdr_release (for a host that ends its process without exit()'s handlers) -- no-ops elsewhere.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ CMakeLists.txt                  |   3 +
+ libs/video/rsx_hdr_switch.h     | 240 +++++++++++++
+ libs/video/rsx_hdr_switch_win.c | 606 ++++++++++++++++++++++++++++++++
+ libs/video/rsx_hdr_switch_win.h |  28 ++
+ libs/video/rsx_vulkan_backend.c |  50 ++-
+ libs/video/rsx_vulkan_backend.h |   6 +
+ tests/test_rsx_hdr_switch.c     | 279 +++++++++++++++
+ 7 files changed, 1211 insertions(+), 1 deletion(-)
+ create mode 100644 libs/video/rsx_hdr_switch.h
+ create mode 100644 libs/video/rsx_hdr_switch_win.c
+ create mode 100644 libs/video/rsx_hdr_switch_win.h
+ create mode 100644 tests/test_rsx_hdr_switch.c
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1477332..98dc2b6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -508,6 +508,9 @@ if(PS3RECOMP_BUILD_TESTS)
+         target_link_libraries(test_rsx_hdr_edid PRIVATE m)
+     endif()
+     add_test(NAME rsx_hdr_edid COMMAND test_rsx_hdr_edid)
++    add_executable(test_rsx_hdr_switch tests/test_rsx_hdr_switch.c)   # dotheroes beta.7: automatic Windows HDR
++    target_include_directories(test_rsx_hdr_switch PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video")
++    add_test(NAME rsx_hdr_switch COMMAND test_rsx_hdr_switch)
+ 
+ 
+     find_package(Python3 3.10 COMPONENTS Interpreter QUIET)
+diff --git a/libs/video/rsx_hdr_switch.h b/libs/video/rsx_hdr_switch.h
+new file mode 100644
+index 0000000..443ddf3
+--- /dev/null
++++ b/libs/video/rsx_hdr_switch.h
+@@ -0,0 +1,240 @@
++/* dotheroes beta.7: Windows' HDR switched on for the display the game's window is on while the game's HDR is on, and
++ * back off when the game no longer needs it -- the decisions only. The system's calls (DisplayConfig on Windows), the
++ * record a separate watchdog process restores from after a crash, and the log are the caller's (rsx_hdr_switch_ops),
++ * so the rules are tested with a fake display layer (tests/test_rsx_hdr_switch.c).
++ *
++ * The rules (the owner's requirements, docs/BETA7_HDR.md section 5):
++ *   - HDR on in the game, the window's display able to show HDR and Windows' HDR off there: switched on. The display is
++ *     the game's from then on ("ours"): it goes back off when the game's HDR is turned off, when the window has moved
++ *     to another display, and when the game ends (rsx_hdr_switch_release_all; after a crash the watchdog, from the
++ *     record written before every switch).
++ *   - Windows' HDR already on: left alone, and never switched off by the game.
++ *   - A display of ours found off again: the player switched it off -- it is no longer ours (nothing to put back at the
++ *     end) and is not switched on again while the game runs, until the game's HDR is turned off and on again.
++ *   - A switch refused, or a display that does not come on within the time allowed: SDR, not tried again this session.
++ *   - A window moving between displays: a new display is acted on once the window has stayed on it for a moment, so a
++ *     window dragged across displays switches nothing on the way.
++ * Header only: the backend's Windows path and the test. */
++#ifndef RSX_HDR_SWITCH_H
++#define RSX_HDR_SWITCH_H
++
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#define RSX_HDR_SWITCH_KEY 400          /* a display's key: its monitor's device path (UTF-8) */
++#define RSX_HDR_SWITCH_MAX 4            /* displays of ours at once (one is usual: the window is on one) */
++#define RSX_HDR_SWITCH_SETTLE_MS 1500u  /* a new display acted on after the window has stayed on it this long */
++#define RSX_HDR_SWITCH_VERIFY_MS 6000u  /* a display switched on, seen on within this */
++#define RSX_HDR_SWITCH_RETRIES 3        /* a switch back off that fails, tried again this many times */
++
++enum { RSX_HDR_SWITCH_ASKED = 1, RSX_HDR_SWITCH_OURS = 2 };
++
++typedef struct rsx_hdr_switch_owned {
++    char key[RSX_HDR_SWITCH_KEY];
++    int state;          /* RSX_HDR_SWITCH_ASKED: switched on, not yet seen on; RSX_HDR_SWITCH_OURS: seen on */
++    uint32_t since;     /* when it was switched on (ms) */
++    int fails;          /* switches back off that failed */
++} rsx_hdr_switch_owned;
++
++typedef struct rsx_hdr_switch {
++    rsx_hdr_switch_owned owned[RSX_HDR_SWITCH_MAX];
++    int nowned;
++    char declined[RSX_HDR_SWITCH_MAX][RSX_HDR_SWITCH_KEY];   /* left alone this session */
++    int ndeclined;
++    char target[RSX_HDR_SWITCH_KEY];   /* the window's display, "" unknown */
++    uint32_t target_since;
++    int started;        /* a first target seen (it needs no settling) */
++    int last_want;
++    char said_sdr[RSX_HDR_SWITCH_KEY];   /* "can't show HDR" said for this display */
++} rsx_hdr_switch;
++
++typedef struct rsx_hdr_switch_ops {
++    void* ctx;
++    /* the display's Windows HDR: 1 on, 0 off, < 0 the display is not there (or unreadable); *capable: it can show HDR */
++    int (*query)(void* ctx, const char* key, int* capable);
++    /* switch Windows' HDR for the display; 0 done, else refused (why: a short reason) */
++    int (*set)(void* ctx, const char* key, int on, char* why, size_t nwhy);
++    /* the displays now of ours (s->owned), for a restore after this process ends: written before every switch on.
++     * 0 kept (and a watchdog guards it); else nothing is switched on (why) */
++    int (*record)(void* ctx, const struct rsx_hdr_switch* s, char* why, size_t nwhy);
++    /* the display's name for the log */
++    void (*name)(void* ctx, const char* key, char* out, size_t nout);
++    void (*log)(void* ctx, const char* msg);
++    /* Windows' HDR changed for the window's display (the output follows it at once) */
++    void (*changed)(void* ctx);
++} rsx_hdr_switch_ops;
++
++static int rsx_hdr_switch_find(const rsx_hdr_switch* s, const char* key)
++{
++    for (int i = 0; i < s->nowned; i++)
++        if (!strcmp(s->owned[i].key, key)) return i;
++    return -1;
++}
++
++static int rsx_hdr_switch_declined(const rsx_hdr_switch* s, const char* key)
++{
++    for (int i = 0; i < s->ndeclined; i++)
++        if (!strcmp(s->declined[i], key)) return 1;
++    return 0;
++}
++
++static void rsx_hdr_switch_decline(rsx_hdr_switch* s, const char* key)
++{
++    if (rsx_hdr_switch_declined(s, key)) return;
++    if (s->ndeclined == RSX_HDR_SWITCH_MAX) {   /* the oldest forgotten */
++        memmove(s->declined[0], s->declined[1], sizeof s->declined[0] * (RSX_HDR_SWITCH_MAX - 1));
++        s->ndeclined--;
++    }
++    snprintf(s->declined[s->ndeclined++], RSX_HDR_SWITCH_KEY, "%s", key);
++}
++
++static void rsx_hdr_switch_drop(rsx_hdr_switch* s, int i)
++{
++    if (i < 0 || i >= s->nowned) return;
++    memmove(&s->owned[i], &s->owned[i + 1], sizeof s->owned[0] * (size_t)(s->nowned - i - 1));
++    s->nowned--;
++}
++
++static void rsx_hdr_switch_say(const rsx_hdr_switch_ops* ops, const char* key, const char* fmt, const char* more)
++{
++    char nm[RSX_HDR_SWITCH_KEY], msg[RSX_HDR_SWITCH_KEY + 300];
++    nm[0] = 0;
++    if (ops->name) ops->name(ops->ctx, key, nm, sizeof nm);
++    snprintf(msg, sizeof msg, fmt, nm[0] ? nm : key, more ? more : "");
++    if (ops->log) ops->log(ops->ctx, msg);
++}
++
++static void rsx_hdr_switch_keep(rsx_hdr_switch* s, const rsx_hdr_switch_ops* ops)
++{
++    char why[200] = "";
++    if (ops->record) ops->record(ops->ctx, s, why, sizeof why);
++}
++
++/* a display of ours switched back off (it is on); 0 done -- it is dropped by the caller -- else kept for a retry */
++static int rsx_hdr_switch_back(rsx_hdr_switch* s, const rsx_hdr_switch_ops* ops, int i, const char* because)
++{
++    char why[200] = "";
++    if (ops->set(ops->ctx, s->owned[i].key, 0, why, sizeof why) == 0) {
++        rsx_hdr_switch_say(ops, s->owned[i].key, "Windows HDR: back off for %s (%s)", because);
++        return 0;
++    }
++    char more[300];
++    snprintf(more, sizeof more, "%s; %s", because, why[0] ? why : "refused");
++    if (++s->owned[i].fails > RSX_HDR_SWITCH_RETRIES) {
++        rsx_hdr_switch_say(ops, s->owned[i].key, "Windows HDR: could not switch it back off for %s (%s): given up", more);
++        return 0;
++    }
++    rsx_hdr_switch_say(ops, s->owned[i].key, "Windows HDR: could not switch it back off for %s (%s): tried again", more);
++    return -1;
++}
++
++/* every display of ours switched back off (the game ends, or the window is gone); none is left ours */
++static void rsx_hdr_switch_release_all(rsx_hdr_switch* s, const rsx_hdr_switch_ops* ops, const char* because)
++{
++    for (int i = s->nowned - 1; i >= 0; i--) {
++        int capable = 0;
++        const int on = ops->query(ops->ctx, s->owned[i].key, &capable);
++        if (on == 1)
++            for (int k = 0; k <= RSX_HDR_SWITCH_RETRIES && rsx_hdr_switch_back(s, ops, i, because) != 0; k++) {}
++        rsx_hdr_switch_drop(s, i);
++    }
++    rsx_hdr_switch_keep(s, ops);
++}
++
++/* one look: want -- the game's HDR is on; key -- the window's display ("" or NULL unknown); now -- ms */
++static void rsx_hdr_switch_tick(rsx_hdr_switch* s, const rsx_hdr_switch_ops* ops, int want, const char* key,
++                                uint32_t now)
++{
++    if (!key) key = "";
++    if (want && !s->last_want) s->ndeclined = 0;   /* HDR asked for again: the player's choice anew */
++    s->last_want = want;
++    if (strcmp(key, s->target) != 0) {
++        snprintf(s->target, sizeof s->target, "%s", key);
++        s->target_since = now;
++        if (!s->started && key[0]) { s->started = 1; s->target_since = now - RSX_HDR_SWITCH_SETTLE_MS; }
++    }
++    const int settled = s->target[0] && (uint32_t)(now - s->target_since) >= RSX_HDR_SWITCH_SETTLE_MS;
++    int changed = 0, dirty = 0;
++
++    /* the displays of ours */
++    for (int i = s->nowned - 1; i >= 0; i--) {
++        rsx_hdr_switch_owned* o = &s->owned[i];
++        int capable = 0;
++        const int on = ops->query(ops->ctx, o->key, &capable);
++        if (on < 0) {
++            rsx_hdr_switch_say(ops, o->key, "Windows HDR: %s is no longer there%s", "");
++            rsx_hdr_switch_drop(s, i);
++            dirty = 1;
++            continue;
++        }
++        const int moved_away = settled && strcmp(o->key, s->target) != 0;
++        if (!want || moved_away) {
++            const char* because = !want ? "HDR turned off in the game" : "the window moved to another display";
++            if (on == 1 && rsx_hdr_switch_back(s, ops, i, because) != 0) continue;   /* tried again next time */
++            if (on == 0 && o->state == RSX_HDR_SWITCH_OURS)
++                rsx_hdr_switch_say(ops, o->key, "Windows HDR: %s already off%s", "");
++            rsx_hdr_switch_drop(s, i);
++            dirty = changed = 1;
++            continue;
++        }
++        if (on == 1) {
++            if (o->state == RSX_HDR_SWITCH_ASKED) {
++                o->state = RSX_HDR_SWITCH_OURS;
++                rsx_hdr_switch_say(ops, o->key, "Windows HDR: on for %s (switched by the game; back off when it ends)%s",
++                                   "");
++                changed = 1;
++            }
++            continue;
++        }
++        if (o->state == RSX_HDR_SWITCH_OURS) {   /* the player's choice: kept */
++            rsx_hdr_switch_say(ops, o->key, "Windows HDR: switched off for %s while the game ran: left off%s", "");
++            rsx_hdr_switch_decline(s, o->key);
++            rsx_hdr_switch_drop(s, i);
++            dirty = changed = 1;
++            continue;
++        }
++        if ((uint32_t)(now - o->since) >= RSX_HDR_SWITCH_VERIFY_MS) {
++            rsx_hdr_switch_say(ops, o->key, "Windows HDR: did not come on for %s: SDR%s", "");
++            rsx_hdr_switch_decline(s, o->key);
++            rsx_hdr_switch_drop(s, i);
++            dirty = 1;
++        }
++    }
++    if (dirty) rsx_hdr_switch_keep(s, ops);
++
++    /* the window's display */
++    if (want && settled && rsx_hdr_switch_find(s, s->target) < 0 && !rsx_hdr_switch_declined(s, s->target)) {
++        int capable = 0;
++        const int on = ops->query(ops->ctx, s->target, &capable);
++        if (on == 0 && capable && s->nowned < RSX_HDR_SWITCH_MAX) {
++            rsx_hdr_switch_owned* o = &s->owned[s->nowned++];
++            memset(o, 0, sizeof *o);
++            snprintf(o->key, sizeof o->key, "%s", s->target);
++            o->state = RSX_HDR_SWITCH_ASKED;
++            o->since = now;
++            char why[200] = "";
++            /* recorded first: a crash during the switch is put back too */
++            if (ops->record && ops->record(ops->ctx, s, why, sizeof why) != 0) {
++                rsx_hdr_switch_say(ops, s->target, "Windows HDR: not switched on for %s (%s): SDR", why);
++                s->nowned--;
++                rsx_hdr_switch_decline(s, s->target);
++                rsx_hdr_switch_keep(s, ops);
++            } else if (ops->set(ops->ctx, s->target, 1, why, sizeof why) != 0) {
++                rsx_hdr_switch_say(ops, s->target, "Windows HDR: could not switch it on for %s (%s): SDR",
++                                   why[0] ? why : "refused");
++                s->nowned--;
++                rsx_hdr_switch_decline(s, s->target);
++                rsx_hdr_switch_keep(s, ops);
++            } else {
++                rsx_hdr_switch_say(ops, s->target, "Windows HDR: switching it on for %s (the game's HDR is on)%s", "");
++            }
++        } else if (on == 0 && !capable && strcmp(s->said_sdr, s->target) != 0) {
++            snprintf(s->said_sdr, sizeof s->said_sdr, "%s", s->target);
++            rsx_hdr_switch_say(ops, s->target, "Windows HDR: %s cannot show HDR: SDR%s", "");
++        }
++    }
++    if (changed && ops->changed) ops->changed(ops->ctx);
++}
++
++#endif
+diff --git a/libs/video/rsx_hdr_switch_win.c b/libs/video/rsx_hdr_switch_win.c
+new file mode 100644
+index 0000000..a76cd1d
+--- /dev/null
++++ b/libs/video/rsx_hdr_switch_win.c
+@@ -0,0 +1,606 @@
++/* dotheroes beta.7: automatic Windows HDR, the Windows side (rsx_hdr_switch_win.h; the rules: rsx_hdr_switch.h).
++ *
++ * - The displays: DisplayConfig. A display's key is its monitor's device path (DISPLAYCONFIG_TARGET_DEVICE_NAME), the
++ *   same from one session to the next; the window's display is the monitor it is mostly on (MonitorFromWindow),
++ *   matched to the active path whose source is that GDI device. Whether it can show HDR and whether Windows' HDR is on
++ *   for it: Windows 11 24H2's GET_ADVANCED_COLOR_INFO_2 (HDR supported and not held back by policy; the user's HDR
++ *   switch, or HDR active); before 24H2 the advanced-colour info (supported, and not an SDR display's managed wide
++ *   colour). Switched with SET_HDR_STATE, else SET_ADVANCED_COLOR_STATE -- what Settings > Display > Use HDR does. No
++ *   administrator rights, nothing installed.
++ * - The switching thread: every look and every switch is made there, never on the window's thread (a switch takes about
++ *   a second); the window's thread only says what it has (rsx_hdr_switch_win_update).
++ * - The record (PS3RECOMP_VK_HDR_RECORD; the port: <install>/config/hdr-switch.txt): the game's process (its id and
++ *   start time) and the displays it has switched on -- written before every switch on, removed when none is left.
++ * - The watchdog: `<game> --hdr-watch`, started before the first switch on through a starter that ends at once (so it
++ *   is not in the game's process tree, and it leaves the game's job where the job allows). It holds a named mutex while
++ *   it waits for the game's process to end, then switches back off every display the record names that is still on
++ *   and removes the record: a crash, or the game's process ended from outside, is put back at once without another
++ *   start. The game looks at the mutex before each switch on and starts another watchdog if it is gone; with none,
++ *   nothing is switched on.
++ * - A record left by an earlier session whose process is gone (the PC was shut down while the game ran) is put back
++ *   when the next session starts. */
++#ifdef _WIN32
++
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <wchar.h>
++
++#include "rsx_hdr_switch.h"
++#include "rsx_hdr_switch_win.h"
++
++#define HSW_LOG(...) fprintf(stderr, "[RSX vulkan] " __VA_ARGS__)
++
++/* the advanced-colour info and switches, declared here by number: older SDK headers lack the 24H2 pair */
++typedef struct { DISPLAYCONFIG_DEVICE_INFO_HEADER h; UINT32 value; UINT32 encoding; UINT32 bpc; } hsw_info1;
++typedef struct { DISPLAYCONFIG_DEVICE_INFO_HEADER h; UINT32 value; UINT32 encoding; UINT32 bpc; UINT32 mode; } hsw_info2;
++typedef struct { DISPLAYCONFIG_DEVICE_INFO_HEADER h; UINT32 value; } hsw_setinfo;
++enum { HSW_GET_INFO = 9, HSW_SET_ADVANCED = 10, HSW_GET_INFO2 = 15, HSW_SET_HDR = 16 };
++
++typedef struct { LUID adapter; UINT32 id; char name[200]; } hsw_target;
++
++/* ---- the displays -------------------------------------------------------------------------------------------- */
++
++static DISPLAYCONFIG_PATH_INFO* hsw_paths(UINT32* np)
++{
++    for (int tries = 0; tries < 4; tries++) {
++        UINT32 n = 0, m = 0;
++        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &n, &m) != ERROR_SUCCESS || !n) return NULL;
++        DISPLAYCONFIG_PATH_INFO* p = calloc(n, sizeof *p);
++        DISPLAYCONFIG_MODE_INFO* md = calloc(m ? m : 1, sizeof *md);
++        if (!p || !md) { free(p); free(md); return NULL; }
++        const LONG rc = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &n, p, &m, md, NULL);
++        free(md);
++        if (rc == ERROR_SUCCESS) { *np = n; return p; }
++        free(p);
++        if (rc != ERROR_INSUFFICIENT_BUFFER) return NULL;
++    }
++    return NULL;
++}
++
++/* the path's target: its key (the monitor's device path) and a name for the log */
++static int hsw_path_key(const DISPLAYCONFIG_PATH_INFO* p, char* key, size_t nkey, char* name, size_t nname)
++{
++    DISPLAYCONFIG_TARGET_DEVICE_NAME tn;
++    memset(&tn, 0, sizeof tn);
++    tn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
++    tn.header.size = sizeof tn;
++    tn.header.adapterId = p->targetInfo.adapterId;
++    tn.header.id = p->targetInfo.id;
++    key[0] = 0;
++    if (name && nname) name[0] = 0;
++    if (DisplayConfigGetDeviceInfo(&tn.header) == ERROR_SUCCESS) {
++        WideCharToMultiByte(CP_UTF8, 0, tn.monitorDevicePath, -1, key, (int)nkey, NULL, NULL);
++        if (name && nname)
++            WideCharToMultiByte(CP_UTF8, 0, tn.monitorFriendlyDeviceName, -1, name, (int)nname, NULL, NULL);
++    }
++    if (!key[0])   /* no device path: the adapter and target (this boot's) */
++        snprintf(key, nkey, "target-%08lx%08lx-%u", (unsigned long)p->targetInfo.adapterId.HighPart,
++                 (unsigned long)p->targetInfo.adapterId.LowPart, (unsigned)p->targetInfo.id);
++    return 0;
++}
++
++static int hsw_source_is(const DISPLAYCONFIG_PATH_INFO* p, const WCHAR* gdi)
++{
++    DISPLAYCONFIG_SOURCE_DEVICE_NAME sn;
++    memset(&sn, 0, sizeof sn);
++    sn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
++    sn.header.size = sizeof sn;
++    sn.header.adapterId = p->sourceInfo.adapterId;
++    sn.header.id = p->sourceInfo.id;
++    return DisplayConfigGetDeviceInfo(&sn.header) == ERROR_SUCCESS && !wcscmp(sn.viewGdiDeviceName, gdi);
++}
++
++/* the active display whose key is this one; 0 found */
++static int hsw_find(const char* key, hsw_target* t)
++{
++    UINT32 n = 0;
++    DISPLAYCONFIG_PATH_INFO* p = hsw_paths(&n);
++    int found = -1;
++    for (UINT32 i = 0; p && i < n && found; i++) {
++        char k[RSX_HDR_SWITCH_KEY];
++        hsw_path_key(&p[i], k, sizeof k, t->name, sizeof t->name);
++        if (!strcmp(k, key)) {
++            t->adapter = p[i].targetInfo.adapterId;
++            t->id = p[i].targetInfo.id;
++            found = 0;
++        }
++    }
++    free(p);
++    return found;
++}
++
++/* the display the window is mostly on: its key, "" unknown */
++static void hsw_window_key(HWND w, char* key, size_t nkey)
++{
++    key[0] = 0;
++    if (!w || !IsWindow(w)) return;
++    HMONITOR m = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
++    MONITORINFOEXW mi;
++    memset(&mi, 0, sizeof mi);
++    mi.cbSize = sizeof mi;
++    if (!m || !GetMonitorInfoW(m, (MONITORINFO*)&mi)) return;
++    UINT32 n = 0;
++    DISPLAYCONFIG_PATH_INFO* p = hsw_paths(&n);
++    for (UINT32 i = 0; p && i < n; i++)
++        if (hsw_source_is(&p[i], mi.szDevice)) { hsw_path_key(&p[i], key, nkey, NULL, 0); break; }
++    free(p);
++}
++
++static int s_info2 = -1;   /* GET_ADVANCED_COLOR_INFO_2 answered (Windows 11 24H2 and later) */
++
++/* 1 Windows' HDR on, 0 off, < 0 unreadable; *capable: the display can show HDR */
++static int hsw_query_target(const hsw_target* t, int* capable)
++{
++    *capable = 0;
++    hsw_info2 i2;
++    memset(&i2, 0, sizeof i2);
++    i2.h.type = (DISPLAYCONFIG_DEVICE_INFO_TYPE)HSW_GET_INFO2;
++    i2.h.size = sizeof i2;
++    i2.h.adapterId = t->adapter;
++    i2.h.id = t->id;
++    if (s_info2 != 0 && DisplayConfigGetDeviceInfo(&i2.h) == ERROR_SUCCESS) {
++        s_info2 = 1;
++        const UINT32 v = i2.value;   /* bit 3 limited by policy, 4 HDR supported, 5 the user's HDR switch */
++        *capable = ((v >> 4) & 1) && !((v >> 3) & 1);
++        return ((v >> 5) & 1) || i2.mode == 2 /* DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR */;
++    }
++    if (s_info2 < 0) s_info2 = 0;
++    hsw_info1 i1;
++    memset(&i1, 0, sizeof i1);
++    i1.h.type = (DISPLAYCONFIG_DEVICE_INFO_TYPE)HSW_GET_INFO;
++    i1.h.size = sizeof i1;
++    i1.h.adapterId = t->adapter;
++    i1.h.id = t->id;
++    if (DisplayConfigGetDeviceInfo(&i1.h) != ERROR_SUCCESS) return -1;
++    const UINT32 v = i1.value;   /* bit 0 supported, 1 enabled, 2 wide colour enforced (an SDR display), 3 force-disabled */
++    *capable = (v & 1) && !(v & 4) && !(v & 8);
++    return (v & 2) && !(v & 4);
++}
++
++static int hsw_set_target(const hsw_target* t, int on, char* why, size_t nwhy)
++{
++    hsw_setinfo s;
++    memset(&s, 0, sizeof s);
++    s.h.size = sizeof s;
++    s.h.adapterId = t->adapter;
++    s.h.id = t->id;
++    s.value = on ? 1u : 0u;
++    LONG rc = ERROR_NOT_SUPPORTED;
++    if (s_info2 == 1) {
++        s.h.type = (DISPLAYCONFIG_DEVICE_INFO_TYPE)HSW_SET_HDR;
++        rc = DisplayConfigSetDeviceInfo(&s.h);
++    }
++    if (rc != ERROR_SUCCESS) {
++        s.h.type = (DISPLAYCONFIG_DEVICE_INFO_TYPE)HSW_SET_ADVANCED;
++        rc = DisplayConfigSetDeviceInfo(&s.h);
++    }
++    if (rc != ERROR_SUCCESS) {
++        snprintf(why, nwhy, "Windows refused it, error %ld", (long)rc);
++        return -1;
++    }
++    return 0;
++}
++
++/* ---- the record ---------------------------------------------------------------------------------------------- */
++
++static WCHAR s_rec[MAX_PATH * 2], s_wlog[MAX_PATH * 2];
++static DWORD s_pid;
++static unsigned long long s_ctime;
++
++static unsigned long long hsw_process_ctime(HANDLE h)
++{
++    FILETIME c, e, k, u;
++    if (!GetProcessTimes(h, &c, &e, &k, &u)) return 0;
++    return ((unsigned long long)c.dwHighDateTime << 32) | c.dwLowDateTime;
++}
++
++static int hsw_wide(const char* s, WCHAR* out, int n)
++{
++    out[0] = 0;
++    return s && *s && MultiByteToWideChar(CP_ACP, 0, s, -1, out, n) > 0;
++}
++
++/* the record's process and displays; 0 read */
++typedef struct { DWORD pid; unsigned long long ctime; int n; char key[8][RSX_HDR_SWITCH_KEY]; } hsw_record;
++
++static int hsw_record_read(const WCHAR* path, hsw_record* r)
++{
++    memset(r, 0, sizeof *r);
++    FILE* f = _wfopen(path, L"rb");
++    if (!f) return -1;
++    char line[RSX_HDR_SWITCH_KEY + 32];
++    int ok = fgets(line, sizeof line, f) && !strncmp(line, "Cubic.Heroes HDR switch record 1", 32);
++    while (ok && fgets(line, sizeof line, f)) {
++        line[strcspn(line, "\r\n")] = 0;
++        unsigned long pid = 0;
++        unsigned long long ct = 0;
++        if (sscanf(line, "pid %lu %llu", &pid, &ct) == 2) { r->pid = (DWORD)pid; r->ctime = ct; }
++        else if (!strncmp(line, "display ", 8) && r->n < 8) snprintf(r->key[r->n++], RSX_HDR_SWITCH_KEY, "%s", line + 8);
++    }
++    fclose(f);
++    return ok && r->pid ? 0 : -1;
++}
++
++static int hsw_record_write(const rsx_hdr_switch* s, char* why, size_t nwhy)
++{
++    if (!s->nowned) {
++        DeleteFileW(s_rec);
++        return 0;
++    }
++    WCHAR tmp[MAX_PATH * 2 + 8];
++    _snwprintf(tmp, sizeof tmp / sizeof tmp[0], L"%ls.tmp", s_rec);
++    tmp[sizeof tmp / sizeof tmp[0] - 1] = 0;
++    FILE* f = _wfopen(tmp, L"wb");
++    if (!f) { snprintf(why, nwhy, "its record could not be written"); return -1; }
++    fprintf(f, "Cubic.Heroes HDR switch record 1\npid %lu %llu\n", (unsigned long)s_pid, s_ctime);
++    for (int i = 0; i < s->nowned; i++) fprintf(f, "display %s\n", s->owned[i].key);
++    const int bad = fflush(f) != 0 || ferror(f);
++    fclose(f);
++    if (bad || !MoveFileExW(tmp, s_rec, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
++        DeleteFileW(tmp);
++        snprintf(why, nwhy, "its record could not be written");
++        return -1;
++    }
++    return 0;
++}
++
++/* every display the record names that is still on, switched back off; the record removed. out: the log's lines */
++static void hsw_restore(const hsw_record* r, void (*say)(const char*))
++{
++    for (int i = 0; i < r->n; i++) {
++        hsw_target t;
++        memset(&t, 0, sizeof t);
++        char line[RSX_HDR_SWITCH_KEY + 300], why[160] = "";
++        int capable = 0;
++        if (hsw_find(r->key[i], &t) != 0) {
++            snprintf(line, sizeof line, "Windows HDR: %s is not connected: nothing to put back", r->key[i]);
++        } else {
++            const int on = hsw_query_target(&t, &capable);
++            if (on == 1 && hsw_set_target(&t, 0, why, sizeof why) == 0)
++                snprintf(line, sizeof line, "Windows HDR: back off for %s", t.name[0] ? t.name : r->key[i]);
++            else if (on == 1)
++                snprintf(line, sizeof line, "Windows HDR: could not switch it back off for %s (%s)",
++                         t.name[0] ? t.name : r->key[i], why);
++            else
++                snprintf(line, sizeof line, "Windows HDR: %s already off", t.name[0] ? t.name : r->key[i]);
++        }
++        say(line);
++    }
++}
++
++/* ---- the watchdog -------------------------------------------------------------------------------------------- */
++
++static HANDLE s_wmu;   /* the watchdog holds it */
++
++static void hsw_mutex_name(DWORD pid, WCHAR* out, size_t n)
++{
++    _snwprintf(out, n, L"Local\\CubicHeroes.HdrWatch.%lu", (unsigned long)pid);
++    out[n - 1] = 0;
++}
++
++static int hsw_watchdog_alive(void)
++{
++    if (!s_wmu) return 0;
++    const DWORD r = WaitForSingleObject(s_wmu, 0);
++    if (r == WAIT_TIMEOUT) return 1;   /* held: the watchdog is there */
++    if (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED) ReleaseMutex(s_wmu);
++    return 0;
++}
++
++/* `"<this program>" <args>`, detached, outside this process's job where it allows */
++static int hsw_spawn(const WCHAR* args)
++{
++    WCHAR exe[MAX_PATH * 2];
++    const DWORD n = GetModuleFileNameW(NULL, exe, sizeof exe / sizeof exe[0]);
++    if (!n || n >= sizeof exe / sizeof exe[0]) return -1;
++    size_t len = wcslen(exe) + wcslen(args) + 8;
++    WCHAR* cmd = malloc(len * sizeof *cmd);
++    if (!cmd) return -1;
++    _snwprintf(cmd, len, L"\"%ls\" %ls", exe, args);
++    cmd[len - 1] = 0;
++    STARTUPINFOW si;
++    memset(&si, 0, sizeof si);
++    si.cb = sizeof si;
++    PROCESS_INFORMATION pi;
++    memset(&pi, 0, sizeof pi);
++    const DWORD base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
++    BOOL ok = CreateProcessW(exe, cmd, NULL, NULL, FALSE, base | CREATE_BREAKAWAY_FROM_JOB, NULL, NULL, &si, &pi);
++    if (!ok) ok = CreateProcessW(exe, cmd, NULL, NULL, FALSE, base, NULL, NULL, &si, &pi);   /* a job without breakaway */
++    free(cmd);
++    if (!ok) return -1;
++    CloseHandle(pi.hThread);
++    CloseHandle(pi.hProcess);
++    return 0;
++}
++
++static int hsw_watchdog_ensure(char* why, size_t nwhy)
++{
++    if (hsw_watchdog_alive()) return 0;
++    if (!s_wmu) {
++        WCHAR name[96];
++        hsw_mutex_name(s_pid, name, sizeof name / sizeof name[0]);
++        s_wmu = CreateMutexW(NULL, FALSE, name);
++        if (!s_wmu) { snprintf(why, nwhy, "no watchdog (its mutex: error %lu)", (unsigned long)GetLastError()); return -1; }
++    }
++    WCHAR args[MAX_PATH * 5];
++    _snwprintf(args, sizeof args / sizeof args[0], L"--hdr-watch-start %lu %llu \"%ls\" \"%ls\"", (unsigned long)s_pid,
++               s_ctime, s_rec, s_wlog);
++    args[sizeof args / sizeof args[0] - 1] = 0;
++    if (hsw_spawn(args) != 0) {
++        snprintf(why, nwhy, "no watchdog (it could not be started: error %lu)", (unsigned long)GetLastError());
++        return -1;
++    }
++    for (int i = 0; i < 100; i++) {   /* 5 s at most */
++        if (hsw_watchdog_alive()) {
++            HSW_LOG("Windows HDR: the watchdog is running (it puts back what the game switched if the game ends "
++                    "without doing so)\n");
++            return 0;
++        }
++        Sleep(50);
++    }
++    snprintf(why, nwhy, "no watchdog (it did not start within 5 s)");
++    return -1;
++}
++
++/* the command line's words (wide); quotes group, no escapes (the paths passed hold none) */
++static int hsw_argv(WCHAR* line, WCHAR** out, int max)
++{
++    int n = 0;
++    WCHAR* p = line;
++    while (*p && n < max) {
++        while (*p == L' ' || *p == L'\t') p++;
++        if (!*p) break;
++        if (*p == L'"') {
++            out[n++] = ++p;
++            while (*p && *p != L'"') p++;
++        } else {
++            out[n++] = p;
++            while (*p && *p != L' ' && *p != L'\t') p++;
++        }
++        if (*p) *p++ = 0;
++    }
++    return n;
++}
++
++static FILE* s_watch_log;
++
++static void hsw_watch_say(const char* line)
++{
++    if (!s_watch_log) return;
++    SYSTEMTIME t;
++    GetSystemTime(&t);
++    fprintf(s_watch_log, "%04u-%02u-%02u %02u:%02u:%02uZ %s\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
++            line);
++    fflush(s_watch_log);
++}
++
++int rsx_hdr_switch_win_watch(int argc, char** argv)
++{
++    (void)argc; (void)argv;   /* the wide command line is read instead: paths in any language */
++    WCHAR* line = _wcsdup(GetCommandLineW());
++    WCHAR* a[8];
++    const int n = line ? hsw_argv(line, a, 8) : 0;
++    /* a[0] the program, a[1] the mode, a[2] the game's id, a[3] its start time, a[4] the record, a[5] the log */
++    if (n < 6) { free(line); return 2; }
++    if (!wcscmp(a[1], L"--hdr-watch-start")) {   /* the starter: the watchdog, then gone */
++        WCHAR args[MAX_PATH * 5];
++        _snwprintf(args, sizeof args / sizeof args[0], L"--hdr-watch %ls %ls \"%ls\" \"%ls\"", a[2], a[3], a[4], a[5]);
++        args[sizeof args / sizeof args[0] - 1] = 0;
++        const int rc = hsw_spawn(args) == 0 ? 0 : 1;
++        free(line);
++        return rc;
++    }
++    if (wcscmp(a[1], L"--hdr-watch") != 0) { free(line); return 2; }
++    const DWORD pid = (DWORD)wcstoul(a[2], NULL, 10);
++    const unsigned long long ctime = wcstoull(a[3], NULL, 10);
++    WCHAR rec[MAX_PATH * 2];
++    wcsncpy(rec, a[4], sizeof rec / sizeof rec[0] - 1);
++    rec[sizeof rec / sizeof rec[0] - 1] = 0;
++    s_watch_log = a[5][0] ? _wfopen(a[5], L"w") : NULL;
++    free(line);
++    char msg[200];
++
++    WCHAR name[96];
++    hsw_mutex_name(pid, name, sizeof name / sizeof name[0]);
++    HANDLE mu = OpenMutexW(SYNCHRONIZE, FALSE, name);
++    HANDLE gp = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
++    if (gp && hsw_process_ctime(gp) != ctime) { CloseHandle(gp); gp = NULL; }   /* another process now has the id */
++    if (mu) WaitForSingleObject(mu, 5000);   /* held from here on: the game sees its watchdog */
++    snprintf(msg, sizeof msg, "watching the game (process %lu)%s", (unsigned long)pid, gp ? "" : ": already ended");
++    hsw_watch_say(msg);
++    DWORD code = 0;
++    if (gp) {
++        WaitForSingleObject(gp, INFINITE);
++        GetExitCodeProcess(gp, &code);
++        CloseHandle(gp);
++    }
++    snprintf(msg, sizeof msg, "the game ended (exit status %lu)", (unsigned long)code);
++    hsw_watch_say(msg);
++    hsw_record r;
++    if (hsw_record_read(rec, &r) == 0 && r.pid == pid && r.ctime == ctime) {
++        if (!r.n) hsw_watch_say("Windows HDR: nothing to put back");
++        hsw_restore(&r, hsw_watch_say);
++        DeleteFileW(rec);
++    } else {
++        hsw_watch_say("Windows HDR: nothing to put back (the game put back what it switched)");
++    }
++    if (mu) { ReleaseMutex(mu); CloseHandle(mu); }
++    if (s_watch_log) fclose(s_watch_log);
++    return 0;
++}
++
++/* ---- the switching thread -------------------------------------------------------------------------------------- */
++
++static HANDLE s_thr, s_wake;
++static volatile LONG s_want, s_quit, s_changed, s_off;
++static HWND volatile s_hwnd;
++static int s_started;
++static char s_because[96] = "the game ended";
++static rsx_hdr_switch s_sw;
++
++static int op_query(void* ctx, const char* key, int* capable)
++{
++    (void)ctx;
++    hsw_target t;
++    memset(&t, 0, sizeof t);
++    if (hsw_find(key, &t) != 0) return -1;
++    return hsw_query_target(&t, capable);
++}
++
++static int op_set(void* ctx, const char* key, int on, char* why, size_t nwhy)
++{
++    (void)ctx;
++    hsw_target t;
++    memset(&t, 0, sizeof t);
++    if (hsw_find(key, &t) != 0) { snprintf(why, nwhy, "the display is not connected"); return -1; }
++    return hsw_set_target(&t, on, why, nwhy);
++}
++
++static int op_record(void* ctx, const rsx_hdr_switch* s, char* why, size_t nwhy)
++{
++    (void)ctx;
++    if (hsw_record_write(s, why, nwhy) != 0) return -1;
++    return s->nowned ? hsw_watchdog_ensure(why, nwhy) : 0;
++}
++
++static void op_name(void* ctx, const char* key, char* out, size_t nout)
++{
++    (void)ctx;
++    hsw_target t;
++    memset(&t, 0, sizeof t);
++    out[0] = 0;
++    if (hsw_find(key, &t) == 0 && t.name[0]) snprintf(out, nout, "%s", t.name);
++}
++
++static void op_log(void* ctx, const char* msg) { (void)ctx; HSW_LOG("%s\n", msg); }
++static void op_changed(void* ctx) { (void)ctx; InterlockedExchange(&s_changed, 1); }
++
++static const rsx_hdr_switch_ops s_ops = { NULL, op_query, op_set, op_record, op_name, op_log, op_changed };
++
++static void hsw_log_line(const char* line) { HSW_LOG("%s\n", line); }
++
++/* a record an earlier session left: put back, unless its process still runs (another game: then nothing is switched
++ * here) */
++static void hsw_previous_session(void)
++{
++    hsw_record r;
++    if (hsw_record_read(s_rec, &r) != 0) return;
++    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, r.pid);
++    DWORD code = 0;
++    const int alive = h && hsw_process_ctime(h) == r.ctime && GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
++    if (h) CloseHandle(h);
++    if (alive) {
++        HSW_LOG("Windows HDR: another session of the game (process %lu) has switched it: no automatic switching here\n",
++                (unsigned long)r.pid);
++        InterlockedExchange(&s_off, 1);
++        return;
++    }
++    HSW_LOG("Windows HDR: an earlier session ended without putting back what it switched: put back now\n");
++    hsw_restore(&r, hsw_log_line);
++    DeleteFileW(s_rec);
++}
++
++static DWORD WINAPI hsw_thread(void* arg)
++{
++    (void)arg;
++    hsw_previous_session();
++    for (;;) {
++        const int busy = s_want || s_sw.nowned;
++        WaitForSingleObject(s_wake, busy ? 500 : 2000);
++        if (s_quit) break;
++        if (s_off) continue;
++        if (!s_want && !s_sw.nowned) {   /* nothing to look at: no system call (the target kept as it was) */
++            char keep[RSX_HDR_SWITCH_KEY];
++            memcpy(keep, s_sw.target, sizeof keep);
++            rsx_hdr_switch_tick(&s_sw, &s_ops, 0, keep, GetTickCount());
++            continue;
++        }
++        char key[RSX_HDR_SWITCH_KEY];
++        hsw_window_key(s_hwnd, key, sizeof key);
++        rsx_hdr_switch_tick(&s_sw, &s_ops, s_want != 0, key, GetTickCount());
++        if (s_sw.nowned && !hsw_watchdog_alive()) {   /* gone: another, so a crash is still put back */
++            char why[200] = "";
++            HSW_LOG("Windows HDR: the watchdog has ended; starting another\n");
++            if (hsw_watchdog_ensure(why, sizeof why) != 0) HSW_LOG("Windows HDR: %s\n", why);
++        }
++    }
++    rsx_hdr_switch_release_all(&s_sw, &s_ops, s_because);
++    return 0;
++}
++
++static void hsw_atexit(void) { rsx_hdr_switch_win_stop("the game ended"); }
++
++void rsx_hdr_switch_win_update(void* hwnd, int want, int moved)
++{
++    if (!s_started) {
++        s_started = 1;
++        const char* auto_ = getenv("PS3RECOMP_VK_HDR_AUTO");
++        if (auto_ && *auto_ == '0') {
++            HSW_LOG("Windows HDR: automatic switching off (PS3RECOMP_VK_HDR_AUTO=0)\n");
++            InterlockedExchange(&s_off, 1);
++            return;
++        }
++        if (!hsw_wide(getenv("PS3RECOMP_VK_HDR_RECORD"), s_rec, MAX_PATH * 2)) {
++            HSW_LOG("Windows HDR: automatic switching off (no record for a watchdog: PS3RECOMP_VK_HDR_RECORD)\n");
++            InterlockedExchange(&s_off, 1);
++            return;
++        }
++        hsw_wide(getenv("PS3RECOMP_VK_HDR_WATCH_LOG"), s_wlog, MAX_PATH * 2);
++        s_pid = GetCurrentProcessId();
++        s_ctime = hsw_process_ctime(GetCurrentProcess());
++        s_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
++        s_hwnd = (HWND)hwnd;
++        s_want = want;
++        s_thr = s_wake ? CreateThread(NULL, 0, hsw_thread, NULL, 0, NULL) : NULL;
++        if (!s_thr) {
++            HSW_LOG("Windows HDR: automatic switching off (its thread could not be started)\n");
++            InterlockedExchange(&s_off, 1);
++            return;
++        }
++        atexit(hsw_atexit);
++        SetEvent(s_wake);   /* the first look at once */
++        return;
++    }
++    if (!s_thr) return;
++    const int was = InterlockedExchange(&s_want, want ? 1 : 0);
++    s_hwnd = (HWND)hwnd;
++    if (moved || was != (want ? 1 : 0)) SetEvent(s_wake);
++}
++
++void rsx_hdr_switch_win_stop(const char* because)
++{
++    if (!s_thr) return;
++    snprintf(s_because, sizeof s_because, "%s", because ? because : "the game ended");
++    /* the game's picture gone before its display goes back to SDR (an HDR frame on an SDR desktop for a moment) */
++    if (s_sw.nowned && s_hwnd) ShowWindowAsync(s_hwnd, SW_HIDE);
++    InterlockedExchange(&s_quit, 1);
++    SetEvent(s_wake);
++    /* waited for, with this thread's window messages handled meanwhile (a switch is announced to every top-level
++     * window); 8 s at most -- the watchdog does what is left */
++    const DWORD end = GetTickCount() + 8000;
++    for (;;) {
++        const DWORD now = GetTickCount();
++        const DWORD left = (LONG)(end - now) > 0 ? end - now : 0;
++        const DWORD r = MsgWaitForMultipleObjects(1, &s_thr, FALSE, left, QS_ALLINPUT);
++        if (r == WAIT_OBJECT_0 + 1) {
++            MSG m;
++            while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
++            continue;
++        }
++        if (r != WAIT_OBJECT_0) HSW_LOG("Windows HDR: putting back took over 8 s: the watchdog finishes it\n");
++        break;
++    }
++    CloseHandle(s_thr);
++    s_thr = NULL;
++}
++
++int rsx_hdr_switch_win_changed(void) { return InterlockedExchange(&s_changed, 0) != 0; }
++
++#else
++typedef int rsx_hdr_switch_win_unused;   /* Windows only */
++#endif
+diff --git a/libs/video/rsx_hdr_switch_win.h b/libs/video/rsx_hdr_switch_win.h
+new file mode 100644
+index 0000000..626e61b
+--- /dev/null
++++ b/libs/video/rsx_hdr_switch_win.h
+@@ -0,0 +1,28 @@
++/* dotheroes beta.7: automatic Windows HDR -- Windows' HDR switched on for the display the game's window is on while the
++ * game's HDR is on, and put back (rsx_hdr_switch.h has the rules; rsx_hdr_switch_win.c the Windows side). Windows
++ * only; every function is a no-op elsewhere. */
++#ifndef RSX_HDR_SWITCH_WIN_H
++#define RSX_HDR_SWITCH_WIN_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* the window's thread, at each message pump of a SHOWN window: its HWND, whether the game's HDR is on, and whether
++ * the window moved or changed display since the last call. Starts the switching thread at the first call. */
++void rsx_hdr_switch_win_update(void* hwnd, int want, int moved);
++/* every display the game switched on put back, and the switching thread ended (it waits, handling this thread's
++ * window messages, a few seconds at most: the watchdog does what is left); because: for the log. Any thread: the
++ * window's end, the host's own end (rsx_vulkan_backend_hdr_release: a process ended without exit()'s handlers), and
++ * exit(). */
++void rsx_hdr_switch_win_stop(const char* because);
++/* 1 once after the game switched Windows' HDR for the window's display (the output looks again at once) */
++int rsx_hdr_switch_win_changed(void);
++/* the watchdog's main: `<game> --hdr-watch-start ...` (a short-lived starter) and `<game> --hdr-watch ...` */
++int rsx_hdr_switch_win_watch(int argc, char** argv);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index a6db013..f402601 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -89,6 +89,7 @@
+ /* dotheroes beta.7 HDR: the window's monitor -- Windows only: elsewhere SDL_syswm.h pulls in the X11 and Wayland headers
+  * (the Linux build has neither, and needs no window handle) */
+ #include <SDL2/SDL_syswm.h>
++#include "rsx_hdr_switch_win.h"   /* dotheroes beta.7: automatic Windows HDR */
+ typedef SRWLOCK vk_mutex_t;
+ static inline void vk_mutex_init(vk_mutex_t* m)    { InitializeSRWLock(m); }
+ static inline void vk_mutex_lock(vk_mutex_t* m)    { AcquireSRWLockExclusive(m); }
+@@ -2194,6 +2195,10 @@ static void vk_hdr_release_swapchain(void);   /* dotheroes beta.7 HDR: below */
+ static void vk_window_drop(const char* why)
+ {
+     if (why) VK_LOG("window disabled, continuing headless: %s\n", why);
++#ifdef _WIN32
++    /* dotheroes beta.7: what the game switched of Windows' HDR put back while the window is still there */
++    rsx_hdr_switch_win_stop(why ? "the game's window closed" : "the game ended");
++#endif
+     if (s_vk.device && pvkDeviceWaitIdle) {
+         vk_device_idle();
+         vk_hdr_release_swapchain();   /* its views of the swapchain's images first */
+@@ -2328,6 +2333,29 @@ void rsx_vulkan_backend_request_hdr(int mode, float paper_nits, float peak_nits,
+ /* the window's output now: 0 SDR, 1 HDR10, 2 scRGB */
+ int rsx_vulkan_backend_hdr_state(void) { return __atomic_load_n(&s_hdr.on, __ATOMIC_ACQUIRE); }
+ 
++/* dotheroes beta.7: what the game switched of Windows' HDR put back now -- a host ending its process without exit()'s
++ * handlers calls it first (any thread); nothing is switched after it */
++void rsx_vulkan_backend_hdr_release(const char* because)
++{
++#ifdef _WIN32
++    rsx_hdr_switch_win_stop(because);
++#else
++    (void)because;
++#endif
++}
++
++/* dotheroes beta.7: automatic Windows HDR's watchdog (rsx_hdr_switch_win.c) -- the host's main hands it
++ * `--hdr-watch-start` and `--hdr-watch`; 2 elsewhere */
++int rsx_vulkan_backend_hdr_watch(int argc, char** argv)
++{
++#ifdef _WIN32
++    return rsx_hdr_switch_win_watch(argc, argv);
++#else
++    (void)argc; (void)argv;
++    return 2;
++#endif
++}
++
+ static int vk_hdr_want(void)
+ {
+     const char* e = getenv("PS3RECOMP_VK_HDR");
+@@ -7476,12 +7504,13 @@ int rsx_vulkan_backend_pump_messages(void)
+             s_win.pending = 1;
+         }
+     }
++    int moved = 0;   /* dotheroes beta.7: for the automatic Windows HDR below */
+     while (SDL_PollEvent(&e)) {
+         /* beta.7 HDR: the window's display may be another -- noted apart from the chain below, which a move must still
+          * reach (the window's place, kept for the next session) */
+         if (e.type == SDL_WINDOWEVENT && (e.window.event == SDL_WINDOWEVENT_MOVED ||
+                                          e.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED))
+-            s_hdr.os_recheck = 1;
++            s_hdr.os_recheck = moved = 1;
+         if (e.type == SDL_QUIT) {
+             if (!g_ps3_host_close_request || !g_ps3_host_close_request(0)) quit = 1;   /* the port asks first */
+         }
+@@ -7502,6 +7531,25 @@ int rsx_vulkan_backend_pump_messages(void)
+                  !__atomic_load_n(&g_ps3_osd_list.open, __ATOMIC_ACQUIRE) &&
+                  (!g_ps3_host_close_request || !g_ps3_host_close_request(1))) quit = 1;
+     }
++#ifdef _WIN32
++    /* dotheroes beta.7: automatic Windows HDR (rsx_hdr_switch_win.c) -- a shown window's handle, whether the game's
++     * HDR is on and whether the window moved; the switching is its own thread's. Windows' HDR switched there: the
++     * system asked again at once (the swapchain follows). A hidden window (a test's) never switches anything. */
++    if (s_vk.window && !(SDL_GetWindowFlags(s_vk.window) & SDL_WINDOW_HIDDEN)) {
++        static SDL_Window* hw_of;
++        static void* hw;
++        if (hw_of != s_vk.window) {
++            SDL_SysWMinfo wi;
++            SDL_VERSION(&wi.version);
++            hw = SDL_GetWindowWMInfo(s_vk.window, &wi) ? (void*)wi.info.win.window : NULL;
++            hw_of = s_vk.window;
++        }
++        if (hw) rsx_hdr_switch_win_update(hw, vk_hdr_want() != 0 && !s_hdr.failed, moved);
++    }
++    if (rsx_hdr_switch_win_changed()) s_hdr.os_recheck = 1;
++#else
++    (void)moved;
++#endif
+     return quit ? -1 : 0;
+ }
+ 
+diff --git a/libs/video/rsx_vulkan_backend.h b/libs/video/rsx_vulkan_backend.h
+index 9640331..ed16930 100644
+--- a/libs/video/rsx_vulkan_backend.h
++++ b/libs/video/rsx_vulkan_backend.h
+@@ -91,6 +91,12 @@ void rsx_vulkan_backend_request_hdr(int mode, float paper_nits, float peak_nits,
+ int rsx_vulkan_backend_hdr_state(void);
+ /* dotheroes beta.7 HDR H2: the window's display's peak over the paper white, 0 when HDR is out or unknown. */
+ float rsx_vulkan_backend_hdr_headroom(void);
++/* dotheroes beta.7: automatic Windows HDR's watchdog -- the host's main calls it for `--hdr-watch-start` and
++ * `--hdr-watch` (rsx_hdr_switch_win.h); returns the process's exit status (2 off Windows). */
++int rsx_vulkan_backend_hdr_watch(int argc, char** argv);
++/* dotheroes beta.7: what the game switched of Windows' HDR put back now (a host that ends its process without exit()'s
++ * handlers calls it first); nothing is switched after it. Any thread; a no-op off Windows. */
++void rsx_vulkan_backend_hdr_release(const char* because);
+ int  rsx_vulkan_backend_window_mode(void);
+ 
+ /* Read the frame back to host memory (and to PS3RECOMP_VK_DUMP if set), and
+diff --git a/tests/test_rsx_hdr_switch.c b/tests/test_rsx_hdr_switch.c
+new file mode 100644
+index 0000000..1286970
+--- /dev/null
++++ b/tests/test_rsx_hdr_switch.c
+@@ -0,0 +1,279 @@
++/* dotheroes beta.7: rsx_hdr_switch's rules on a fake display layer -- Windows' HDR switched on for the window's display
++ * and back off at the end, left alone where it was already on, the player's own switch kept, a window moved between
++ * displays (and one dragged across them), refusals and a display that does not come on, a display unplugged, a switch
++ * back off that fails once, and the record written before every switch on. */
++#include <stdio.h>
++#include <string.h>
++
++#include "rsx_hdr_switch.h"
++
++static int fails;
++#define CHECK(c, what) do { if (!(c)) { printf("FAIL: %s\n", what); fails++; } } while (0)
++
++typedef struct {
++    const char* key;
++    int capable, on, gone;
++    int refuse_on, refuse_off;   /* the next switches refused */
++    int stays_off;               /* a switch on "succeeds" but the display stays off */
++    int sets_on, sets_off;
++} fake_display;
++
++typedef struct {
++    fake_display d[3];
++    int refuse_record;
++    int records;                 /* record() calls */
++    int recorded_n;              /* displays of ours at the last record() */
++    char recorded[RSX_HDR_SWITCH_MAX][RSX_HDR_SWITCH_KEY];
++    int on_before_record;        /* a switch on made before the display was recorded: never */
++    int changed;
++    char log[8192];
++} fake;
++
++static fake_display* fd(fake* f, const char* key)
++{
++    for (int i = 0; i < 3; i++)
++        if (f->d[i].key && !strcmp(f->d[i].key, key)) return &f->d[i];
++    return NULL;
++}
++
++static int f_query(void* ctx, const char* key, int* capable)
++{
++    fake_display* d = fd(ctx, key);
++    if (!d || d->gone) return -1;
++    *capable = d->capable;
++    return d->on;
++}
++
++static int f_set(void* ctx, const char* key, int on, char* why, size_t nwhy)
++{
++    fake* f = ctx;
++    fake_display* d = fd(f, key);
++    if (!d || d->gone) { snprintf(why, nwhy, "no such display"); return -1; }
++    if (on) {
++        int listed = 0;
++        for (int i = 0; i < f->recorded_n; i++) listed |= !strcmp(f->recorded[i], key);
++        if (!listed) f->on_before_record = 1;
++        if (d->refuse_on) { d->refuse_on--; snprintf(why, nwhy, "refused by the fake"); return -1; }
++        d->sets_on++;
++        if (!d->stays_off) d->on = 1;
++    } else {
++        if (d->refuse_off) { d->refuse_off--; snprintf(why, nwhy, "refused by the fake"); return -1; }
++        d->sets_off++;
++        d->on = 0;
++    }
++    return 0;
++}
++
++static int f_record(void* ctx, const rsx_hdr_switch* s, char* why, size_t nwhy)
++{
++    fake* f = ctx;
++    f->records++;
++    if (f->refuse_record) { snprintf(why, nwhy, "no watchdog"); return -1; }
++    f->recorded_n = s->nowned;
++    for (int i = 0; i < s->nowned; i++) snprintf(f->recorded[i], RSX_HDR_SWITCH_KEY, "%s", s->owned[i].key);
++    return 0;
++}
++
++static void f_name(void* ctx, const char* key, char* out, size_t n) { (void)ctx; snprintf(out, n, "[%s]", key); }
++
++static void f_log(void* ctx, const char* msg)
++{
++    fake* f = ctx;
++    strncat(f->log, msg, sizeof f->log - strlen(f->log) - 2);
++    strcat(f->log, "\n");
++}
++
++static void f_changed(void* ctx) { ((fake*)ctx)->changed++; }
++
++static rsx_hdr_switch_ops ops_for(fake* f)
++{
++    rsx_hdr_switch_ops o = { f, f_query, f_set, f_record, f_name, f_log, f_changed };
++    return o;
++}
++
++/* two displays: A (HDR capable), B (SDR only); and C (HDR capable) */
++static void setup(fake* f, rsx_hdr_switch* s, int a_on)
++{
++    memset(f, 0, sizeof *f);
++    memset(s, 0, sizeof *s);
++    f->d[0].key = "A"; f->d[0].capable = 1; f->d[0].on = a_on;
++    f->d[1].key = "B"; f->d[1].capable = 0;
++    f->d[2].key = "C"; f->d[2].capable = 1;
++}
++
++/* ticks every 500 ms from t, for ms */
++static uint32_t run(rsx_hdr_switch* s, rsx_hdr_switch_ops* o, int want, const char* key, uint32_t t, uint32_t ms)
++{
++    for (uint32_t e = 0; e <= ms; e += 500) rsx_hdr_switch_tick(s, o, want, key, t + e);
++    return t + ms + 500;
++}
++
++int main(void)
++{
++    fake f;
++    rsx_hdr_switch s;
++    rsx_hdr_switch_ops o;
++    uint32_t t;
++
++    /* 1. HDR on, Windows' HDR off on an HDR display: switched on at the first look, recorded first; back off at the end */
++    setup(&f, &s, 0); o = ops_for(&f);
++    rsx_hdr_switch_tick(&s, &o, 1, "A", 1000);
++    CHECK(f.d[0].on == 1 && f.d[0].sets_on == 1, "1: switched on at the first look (no settling for the first display)");
++    CHECK(!f.on_before_record && f.recorded_n == 1 && !strcmp(f.recorded[0], "A"), "1: recorded before the switch");
++    rsx_hdr_switch_tick(&s, &o, 1, "A", 1500);
++    CHECK(s.nowned == 1 && s.owned[0].state == RSX_HDR_SWITCH_OURS, "1: seen on: ours");
++    CHECK(f.changed >= 1, "1: the output told");
++    t = run(&s, &o, 1, "A", 2000, 10000);
++    CHECK(f.d[0].sets_on == 1 && f.d[0].sets_off == 0, "1: nothing more while it stays on");
++    rsx_hdr_switch_release_all(&s, &o, "the game ended");
++    CHECK(f.d[0].on == 0 && f.d[0].sets_off == 1, "1: back off at the end");
++    CHECK(s.nowned == 0 && f.recorded_n == 0, "1: nothing left of ours, the record empty");
++    CHECK(strstr(f.log, "back off for [A] (the game ended)") != NULL, "1: said in the log");
++
++    /* 2. Windows' HDR already on: left alone, never switched off */
++    setup(&f, &s, 1); o = ops_for(&f);
++    t = run(&s, &o, 1, "A", 1000, 5000);
++    rsx_hdr_switch_release_all(&s, &o, "the game ended");
++    t = run(&s, &o, 0, "A", t, 3000);
++    CHECK(f.d[0].on == 1 && f.d[0].sets_on == 0 && f.d[0].sets_off == 0, "2: already on: never switched either way");
++
++    /* 3. the player switches it off while the game runs: left off, not switched on again, nothing put back */
++    setup(&f, &s, 0); o = ops_for(&f);
++    t = run(&s, &o, 1, "A", 1000, 2000);
++    f.d[0].on = 0;   /* the player, in Windows' settings */
++    t = run(&s, &o, 1, "A", t, 10000);
++    CHECK(f.d[0].on == 0 && f.d[0].sets_on == 1, "3: the player's off kept: not switched on again");
++    CHECK(s.nowned == 0 && f.recorded_n == 0, "3: no longer ours, nor in the record");
++    rsx_hdr_switch_release_all(&s, &o, "the game ended");
++    CHECK(f.d[0].sets_off == 0, "3: nothing switched at the end");
++    CHECK(strstr(f.log, "switched off for [A] while the game ran: left off") != NULL, "3: said in the log");
++
++    /* 4. ... off and then on again by the player: theirs -- left on at the end */
++    setup(&f, &s, 0); o = ops_for(&f);
++    t = run(&s, &o, 1, "A", 1000, 2000);
++    f.d[0].on = 0;
++    t = run(&s, &o, 1, "A", t, 1000);
++    f.d[0].on = 1;
++    t = run(&s, &o, 1, "A", t, 3000);
++    rsx_hdr_switch_release_all(&s, &o, "the game ended");
++    CHECK(f.d[0].on == 1 && f.d[0].sets_off == 0, "4: the player's own on kept at the end");
++
++    /* 5. HDR off in the game: back off at once; on again: switched on again (the player asked anew) */
++    setup(&f, &s, 0); o = ops_for(&f);
++    t = run(&s, &o, 1, "A", 1000, 2000);
++    t = run(&s, &o, 0, "A", t, 1000);
++    CHECK(f.d[0].on == 0 && f.d[0].sets_off == 1 && s.nowned == 0, "5: HDR off in the game: back off");
++    CHECK(strstr(f.log, "back off for [A] (HDR turned off in the game)") != NULL, "5: said why");
++    t = run(&s, &o, 1, "A", t, 1000);
++    CHECK(f.d[0].on == 1 && f.d[0].sets_on == 2, "5: HDR on again: switched on again");
++    /* ... and after the player's off, the game's off and on asks again */
++    f.d[0].on = 0;
++    t = run(&s, &o, 1, "A", t, 2000);
++    CHECK(f.d[0].on == 0, "5: the player's off kept");
++    t = run(&s, &o, 0, "A", t, 1000);
++    t = run(&s, &o, 1, "A", t, 1000);
++    CHECK(f.d[0].on == 1 && f.d[0].sets_on == 3, "5: the game's HDR off and on: switched on again");
++
++    /* 6. the window moved to an SDR-only display: the first back off; back again: on again */
++    setup(&f, &s, 0); o = ops_for(&f);
++    t = run(&s, &o, 1, "A", 1000, 2000);
++    rsx_hdr_switch_tick(&s, &o, 1, "B", t);
++    rsx_hdr_switch_tick(&s, &o, 1, "B", t + 500);
++    CHECK(f.d[0].on == 1, "6: not before the window has stayed on the new display");
++    t = run(&s, &o, 1, "B", t + 1000, 3000);
++    CHECK(f.d[0].on == 0 && f.d[0].sets_off == 1 && s.nowned == 0, "6: moved away: the first display back off");
++    CHECK(f.d[1].sets_on == 0, "6: the SDR display never switched");
++    CHECK(strstr(f.log, "[B] cannot show HDR: SDR") != NULL, "6: said once");
++    t = run(&s, &o, 1, "B", t, 5000);
++    {
++        const char* p = strstr(f.log, "cannot show HDR");
++        CHECK(p && !strstr(p + 1, "cannot show HDR"), "6: said only once");
++    }
++    t = run(&s, &o, 1, "A", t, 3000);
++    CHECK(f.d[0].on == 1 && f.d[0].sets_on == 2, "6: back on the HDR display: switched on again");
++    CHECK(strstr(f.log, "(the window moved to another display)") != NULL, "6: said why");
++
++    /* 7. dragged across: A, B, A within the settling time -- nothing switched off */
++    setup(&f, &s, 0); o = ops_for(&f);
++    t = run(&s, &o, 1, "A", 1000, 2000);
++    rsx_hdr_switch_tick(&s, &o, 1, "B", t);
++    rsx_hdr_switch_tick(&s, &o, 1, "B", t + 700);
++    rsx_hdr_switch_tick(&s, &o, 1, "A", t + 1000);
++    t = run(&s, &o, 1, "A", t + 1200, 4000);
++    CHECK(f.d[0].on == 1 && f.d[0].sets_off == 0 && f.d[0].sets_on == 1, "7: a drag across switches nothing");
++
++    /* 8. moved to another HDR display that is off: the first off, the second on; the end puts the second back */
++    setup(&f, &s, 0); o = ops_for(&f);
++    t = run(&s, &o, 1, "A", 1000, 2000);
++    t = run(&s, &o, 1, "C", t, 4000);
++    CHECK(f.d[0].on == 0 && f.d[2].on == 1 && s.nowned == 1 && !strcmp(s.owned[0].key, "C"), "8: A back off, C on");
++    rsx_hdr_switch_release_all(&s, &o, "the game ended");
++    CHECK(f.d[2].on == 0 && f.d[0].on == 0, "8: the end: both as they were");
++
++    /* 9. a switch refused: SDR, not tried again this session */
++    setup(&f, &s, 0); o = ops_for(&f);
++    f.d[0].refuse_on = 5;
++    t = run(&s, &o, 1, "A", 1000, 10000);
++    CHECK(f.d[0].on == 0 && f.d[0].refuse_on == 4 && s.nowned == 0, "9: refused once, not tried again");
++    CHECK(f.recorded_n == 0, "9: the record emptied again");
++    CHECK(strstr(f.log, "could not switch it on for [A] (refused by the fake): SDR") != NULL, "9: said in the log");
++
++    /* 10. no watchdog to guard the switch: nothing switched */
++    setup(&f, &s, 0); o = ops_for(&f);
++    f.refuse_record = 1;
++    t = run(&s, &o, 1, "A", 1000, 5000);
++    CHECK(f.d[0].on == 0 && f.d[0].sets_on == 0 && !f.on_before_record, "10: no record kept: no switch");
++    CHECK(strstr(f.log, "not switched on for [A] (no watchdog): SDR") != NULL, "10: said why");
++
++    /* 11. a switch accepted but the display stays off: given up after the verify time, SDR */
++    setup(&f, &s, 0); o = ops_for(&f);
++    f.d[0].stays_off = 1;
++    t = run(&s, &o, 1, "A", 1000, 4000);
++    CHECK(s.nowned == 1 && s.owned[0].state == RSX_HDR_SWITCH_ASKED, "11: waited for within the verify time");
++    t = run(&s, &o, 1, "A", t, 6000);
++    CHECK(s.nowned == 0 && f.d[0].sets_on == 1, "11: given up once, not tried again");
++    CHECK(strstr(f.log, "did not come on for [A]: SDR") != NULL, "11: said in the log");
++
++    /* 12. a display of ours unplugged: dropped (nothing to switch) */
++    setup(&f, &s, 0); o = ops_for(&f);
++    t = run(&s, &o, 1, "A", 1000, 2000);
++    f.d[0].gone = 1;
++    t = run(&s, &o, 1, "", t, 2000);
++    CHECK(s.nowned == 0 && f.recorded_n == 0, "12: an unplugged display dropped");
++
++    /* 13. a switch back off refused once: tried again, then done */
++    setup(&f, &s, 0); o = ops_for(&f);
++    t = run(&s, &o, 1, "A", 1000, 2000);
++    f.d[0].refuse_off = 1;
++    rsx_hdr_switch_tick(&s, &o, 0, "A", t);
++    CHECK(f.d[0].on == 1 && s.nowned == 1 && f.recorded_n == 1, "13: refused: still ours, still recorded");
++    rsx_hdr_switch_tick(&s, &o, 0, "A", t + 500);
++    CHECK(f.d[0].on == 0 && s.nowned == 0 && f.recorded_n == 0, "13: tried again: back off");
++    /* ... and at the end, refusals retried there and then */
++    setup(&f, &s, 0); o = ops_for(&f);
++    t = run(&s, &o, 1, "A", 1000, 2000);
++    f.d[0].refuse_off = 2;
++    rsx_hdr_switch_release_all(&s, &o, "the game ended");
++    CHECK(f.d[0].on == 0 && s.nowned == 0, "13: the end retries a refusal");
++
++    /* 14. the window's display unknown: nothing done */
++    setup(&f, &s, 0); o = ops_for(&f);
++    t = run(&s, &o, 1, "", 1000, 5000);
++    CHECK(f.d[0].sets_on == 0 && f.records == 0, "14: no display known: nothing switched");
++
++    /* 15. HDR off in the game from the start: nothing switched */
++    setup(&f, &s, 0); o = ops_for(&f);
++    t = run(&s, &o, 0, "A", 1000, 5000);
++    rsx_hdr_switch_release_all(&s, &o, "the game ended");
++    CHECK(f.d[0].sets_on == 0 && f.d[0].sets_off == 0, "15: HDR off: Windows' HDR untouched");
++
++    /* 16. the clock wrapping round (the ms counter) changes nothing */
++    setup(&f, &s, 0); o = ops_for(&f);
++    t = run(&s, &o, 1, "A", 0xFFFFF000u, 2000);
++    CHECK(f.d[0].on == 1 && s.owned[0].state == RSX_HDR_SWITCH_OURS, "16: across the wrap: switched and seen on");
++    t = run(&s, &o, 1, "B", t, 4000);
++    CHECK(f.d[0].on == 0, "16: and moved away across it");
++
++    printf("rsx_hdr_switch: %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
++    return fails ? 1 : 0;
++}
+-- 
+2.56.0.windows.3
+

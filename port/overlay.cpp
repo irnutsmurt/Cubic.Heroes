@@ -57,7 +57,8 @@ int cellPad_ui_device(void);
 void dotheroes_host_pause(int on);
 void ps3_host_quit(const char* why);
 void rsx_vulkan_backend_request_display(int mode, int vsync) __attribute__((weak));
-/* beta.7 HDR (H1): mode 0 off, 1 on where Windows' HDR is on for the window's display; the paper white (0 "auto") */
+/* beta.7 HDR (H1): mode 0 off, 1 on -- on Windows, Windows' HDR switched on for an HDR display and put back (ps3recomp
+ * 0189); the paper white (0 "auto") */
 void rsx_vulkan_backend_request_hdr(int mode, float paper_nits, float peak_nits, float min_nits) __attribute__((weak));
 void nsm_set_volumes(float master, float music, float effects, int mute) __attribute__((weak));
 int dotheroes_set_frame_limit(const char* value);   /* main.cpp: 1 when applied at once */
@@ -182,11 +183,12 @@ std::vector<Item> page_items(int p)
                  { "DOTHEROES_SHADOW_DETAIL", "Shadow detail", { { "standard", "Standard" }, { "high", "High" } }, 1,
                    "standard" },
                  { "DOTHEROES_SHADOW_OCCLUSION", "Ambient occlusion", { { "off", "Off" }, { "on", "On" } }, 1, "off" },
-                 /* beta.7 HDR (H1): HDR output where the window's display is in HDR -- Windows' own HDR switch for it;
+                 /* beta.7 HDR (H1): HDR output on an HDR display -- on Windows, Windows' HDR turned on for it while the game runs
+                  * (ps3recomp 0189);
                   * elsewhere a display whose EDID declares HDR (ps3recomp 0188) -- and its brightness of normal scenes
                   * (the paper white: Windows' own SDR content brightness, or nits); live */
 #ifdef _WIN32
-                 { "DOTHEROES_HDR", "HDR", { { "off", "Off" }, { "on", "On (when Windows HDR is on)" } }, 1, "off" },
+                 { "DOTHEROES_HDR", "HDR", { { "off", "Off" }, { "on", "On (turns Windows HDR on)" } }, 1, "off" },
 #else
                  { "DOTHEROES_HDR", "HDR", { { "off", "Off" }, { "on", "On (on an HDR display)" } }, 1, "off" },
 #endif

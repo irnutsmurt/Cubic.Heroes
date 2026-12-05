@@ -3,7 +3,8 @@
 The owner's order (2026-12-03): HDR development on its own branch (`beta7-hdr`, from the beta7 integration), H0
 measurements first, then H1 native HDR10/scRGB output; SDR stays the default with no visual change when HDR is off;
 proper HDR output, not an SDR image put into an HDR swapchain; H2 (highlights above paper white) kept separate for the
-owner's review after H1; automatic Windows HDR switching a later follow-up. The design is docs/M13_PLAN.md section 2
+owner's review after H1; automatic Windows HDR switching a later follow-up (in beta.7 since: section 4, the owner's
+decision of 2026-12-05). The design is docs/M13_PLAN.md section 2
 (the M13 research plan), brought up to date for beta.7. [M] measured, [C] read in the code, [D] from earlier documents.
 
 ## 1. H0: measurements (no visible change)
@@ -405,7 +406,8 @@ of field at 0 is what sharpens them.
   non-Windows branch only, compiled here for Linux, not run on Linux again). **The limitation:** a display that can show HDR but
   whose HDR the compositor has switched off still gets HDR10 (the compositor maps it to SDR); a sandbox without
   /sys/class/drm gets SDR. Windows is unchanged.
-- **The setting's wording:** "On (when Windows HDR is on)" on Windows, "On (on an HDR display)" elsewhere.
+- **The setting's wording:** "On (when Windows HDR is on)" on Windows, "On (on an HDR display)" elsewhere (on Windows
+  since section 4: "On (turns Windows HDR on)").
 - **The capability report** (0180) says what the surface offers ("the display's surface offers HDR10 ...: yes"), no
   longer "HDR output not used" just before HDR output starts.
 
@@ -424,7 +426,7 @@ of field at 0 is what sharpens them.
   machine, so HDR output on Linux is checked by its encode and logs, not by eye.
 - The cost on an integrated GPU (Vega 8: 0.5 ms at 720p, 1.1 ms at 1080p) -- Off costs nothing.
 - The game's own album photos and the in-game menu's background stay SDR (they read the 8-bit picture).
-- Automatic Windows HDR switching: a separate follow-up (the owner's order).
+- Automatic Windows HDR switching: a separate follow-up (the owner's order) -- done for beta.7 since, section 4.
 
 ### 3.7 Status
 
@@ -434,3 +436,86 @@ default. The owner's remaining question, the water glints
 with HDR off, is answered in 3.4 (faithful at default settings, confirmed on the played build). The Linux instance's
 part (SDR unchanged, Mesa/RADV, the Vega 8's cost, 0188's build and detection) is complete; HDR display validation on
 Linux is unavailable on its SDR-only hardware, not a failed test.
+
+## 4. Automatic Windows HDR (the owner's decision, 2026-12-05; ps3recomp 0189)
+
+The owner's requirements: with HDR on in Cubic.Heroes, Windows' HDR switched on for the HDR-capable display the game
+is on, a display already in HDR left alone, everything the game switched put back when it ends -- after a crash or a
+forced end too, without another launch -- the window's move between displays followed, a change the player makes in
+Windows' settings while the game runs never overwritten, a graceful fallback to SDR, Windows only, no administrator
+rights, external utilities or services; the setting's descriptions updated; H1/H2 output and Medium unchanged. The
+narrow exception to docs/PC_EXPERIENCE.md's "the monitor's mode is never changed" is the owner's approval.
+
+### 4.1 How [C]
+
+- **The rules** (libs/video/rsx_hdr_switch.h, platform-free; the runtime's unit test tests/test_rsx_hdr_switch.c runs
+  them on a fake display layer: 16 scenarios):
+  - the game's HDR on and the window on a display: its Windows HDR read; off and the display able to show HDR --
+    switched on, and the display noted as the game's; already on -- left alone (never the game's);
+  - a display of the game's is switched back off when the game's HDR is turned off, when the window has moved to
+    another display (after it stayed there 1.5 s: a window dragged across is not switched at every step), and when
+    the game ends; a switch back that fails is tried again (3 times);
+  - a display of the game's seen off while the game runs -- the player switched it off in Windows' settings -- is no
+    longer the game's and is not switched on again in this session until the game's HDR is turned off and on; seen
+    off again after it was switched on and confirmed, the same. A display switched on but not seen on within 6 s, or
+    a display Windows refuses to switch: SDR, said once in the log;
+  - a display that cannot show HDR (its monitor's Windows HDR support, DisplayConfig's
+    GET_ADVANCED_COLOR_INFO_2 where Windows has it, else GET_ADVANCED_COLOR_INFO without wide-colour-only displays):
+    nothing switched, SDR.
+- **Windows' side** (libs/video/rsx_hdr_switch_win.c): every DisplayConfig query and switch runs on a thread of its
+  own, never on the window's thread (a display change takes Windows a second or two); the window's message pump only
+  says where the window is and whether the game's HDR is on. The display is found from the window (MonitorFromWindow),
+  its DisplayConfig path from the GDI name, and it is known by its monitor's device path. The switch is
+  DisplayConfigSetDeviceInfo: SET_HDR_STATE on Windows 11 24H2 and later, else SET_ADVANCED_COLOR_STATE -- the same
+  switch as Settings > Display > Use HDR; no administrator rights. When Windows' HDR changes, the output looks again
+  at once (H1's swapchain rebuild).
+- **The record** (`<install>/config/hdr-switch.txt`): the displays the game has switched on, written before each
+  switch and removed when nothing is the game's; the game's process id and start time.
+- **The watchdog** for a crash or a forced end: the game's own program, `dotheroes.exe --hdr-watch`, started by a
+  short-lived `--hdr-watch-start` so that it is outside the game's process tree (a `taskkill /T` of the game does not
+  end it) and out of the game's job where Windows allows it. It waits on the game's process; when the game is gone it
+  reads the record and puts back what is still the game's -- within a second of the end -- then removes the record
+  and ends (`<install>/logs/hdr-watch.log`). It holds a named mutex while it runs; the game starts another if it ends
+  early. With no watchdog running, the game does not switch. The one case it cannot cover: another program that
+  starts the game inside a job object no process may leave, and ends the whole job -- the game and its watchdog
+  together; the next start of the game puts it back then (below). Cubic.Heroes' launcher starts the game outside any
+  job.
+- **The game's own end:** a normal exit (the in-game Quit, the window closed) puts back what it switched before the
+  process ends -- the window hidden first, a few seconds at most; whatever is left the watchdog finishes. An earlier
+  session's record found at a start (a power loss, the watchdog stopped too) is put back then.
+- **Off:** DOTHEROES_HDR off, a hidden or absent window (the offscreen tests), PS3RECOMP_VK_HDR_AUTO=0 (opt out), or a
+  game started outside an installation (no record path): nothing switched. Off Windows the code builds to nothing.
+- **The settings' descriptions:** the launcher's and the in-game menu's HDR "On" says "On (turns Windows HDR on)" on
+  Windows; the setting's help (config/settings_schema.json) says what is switched and put back. Linux unchanged.
+
+### 4.2 Checks [M]
+
+- **The rules:** the runtime's unit test (ctest `rsx_hdr_switch`, 16 scenarios: switched on and back at the end,
+  already on, the player's off, off then on, the game's HDR off and on, moved to an SDR display and back, dragged
+  across, moved to another HDR display, a refused switch, no watchdog, a switch not taking, a display unplugged, a
+  refused switch back, an unknown display, HDR off from the start, the ms clock wrapping) -- PASS; three deliberate
+  mistakes (no settling, no record before a switch, the player's off kept after the game's HDR off and on) each made
+  it fail.
+- **The Linux build:** the switch file and the backend compiled for x86_64-linux-gnu (build/deps/linux's SDL2
+  headers): clean, the Windows code absent.
+- **On screen** (2026-12-05 18:28-18:34Z, the owner's approval; Windows 11 24H2, RTX 3070; the main display a 1080p
+  144 Hz HDR monitor, the second a portrait 75 Hz SDR monitor; a development build of this change, v1.00;
+  `tests/hdr_auto_switch_check.py`, every display's Windows HDR noted first and put back after each run -- checked):
+  - **start-stop, borderless, exclusive:** Windows' HDR switched on 0.9-1.1 s after the game's start, HDR10 output,
+    the record and the watchdog there while the game runs; the game closed as a player closes it: back off, put back
+    by the game itself (the watchdog found nothing to do), no record, no process left;
+  - **already-on:** never switched, no record, still on after the game;
+  - **crash** (the game's process terminated) and **tree-kill** (`taskkill /F /T`): put back by the watchdog 0.3 s
+    after the game's end, no record, no process left;
+  - **player-off:** switched off in Windows while the game runs: kept off, said in the log, not in the record, off
+    after the game; **player-on-again** (off, then on, by the player): on after the game;
+  - **move:** the window moved to the SDR display: the HDR display back off 1.8 s later, the SDR display untouched
+    ("cannot show HDR: SDR"); moved back: on again 1.8 s later; off at the end;
+  - **sdr-display:** started on the SDR display: nothing switched;
+  - **earlier-session:** a record left by an ended session, its display on: put back 0.3 s after the next start's
+    window (HDR off in that session), the record removed;
+  - **menu:** HDR turned on, off, on, off in the in-game menu (tests/scripts/hdr_live.drive): Windows' HDR on, off,
+    on, off with it, the output SDR -> HDR10 -> SDR -> HDR10 -> SDR;
+  - no crash or hang report.
+  The first full run's one failure was the test's: it looked for the record's removal the moment the display read
+  off, 0.1 s before the game's switch call returned and removed it; the test waits for it now, and passes.
