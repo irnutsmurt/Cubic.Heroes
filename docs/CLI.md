@@ -60,7 +60,7 @@ One command at a time; options may follow in any order. `--opt=value` and `--opt
 | Command | What it does |
 |---|---|
 | *(none)*, `--launcher` | open the launcher's window |
-| `--play` | start the game directly, with no launcher window; `CubicHeroes` waits for it and exits with the game's own exit status. The game runs in a job of `CubicHeroes`'s: a caller that ends `CubicHeroes` ends the game too |
+| `--play` | start the game directly, with no launcher window; `CubicHeroes` waits for it and exits with the game's own exit status. The game runs in a job of `CubicHeroes`'s: a caller that ends `CubicHeroes` ends the game too (on Windows the game's automatic-HDR watchdog leaves that job, so it can still put Windows' HDR back) |
 | `--install --disc PATH [--keys PATH] [--rpcs3 PATH]` | install from your disc image (or disc folder), headless; the program's keys are found beside the disc or where they were found before, unless given; resumes an interrupted install. **Does nothing if the game is already installed** (`--repair` rebuilds it from the disc anyway) |
 | `--update` | bring the game up to date with this version of Cubic.Heroes (after you put a newer `CubicHeroes` in the folder): your saves backed up, then rebuilt **only if the tools changed** ("Already up to date: nothing rebuilt" otherwise) |
 | `--check-update` | look for a newer release on the installation's update channel (the setting `LAUNCHER_UPDATE_CHANNEL`: a beta's default includes test releases); nothing downloaded |

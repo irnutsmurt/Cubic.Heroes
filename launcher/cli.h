@@ -732,11 +732,14 @@ static int cmd_play(const Args& a)
     _putenv_s("CUBIC_DIRECT_PLAY", "1");
     _putenv_s("CUBIC_LAUNCHER", "");
     _putenv_s("CUBIC_LAUNCHER_PID", "");
-    // the game in a job of ours: a calling launcher (Steam, a frontend) that ends CubicHeroes ends the game with it
+    // the game in a job of ours: a calling launcher (Steam, a frontend) that ends CubicHeroes ends the game with it.
+    // BREAKAWAY_OK: a process started with CREATE_BREAKAWAY_FROM_JOB leaves it -- the game's automatic Windows HDR
+    // watchdog (ps3recomp 0189), which must outlive the game to put Windows' HDR back after it; nothing else asks in direct play (no Return to
+    // Launcher here: CUBIC_LAUNCHER is empty)
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
     if (job) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = {};
-        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li);
     }
     STARTUPINFOW si = { sizeof si };

@@ -15,6 +15,9 @@ the primary display unless said; checked from outside (DisplayConfig, the test's
   already-on       Windows' HDR already on: left alone (never switched, no record), still on after the game
   crash            the game's process ended from outside (TerminateProcess): the watchdog puts it back
   tree-kill        its process tree ended (taskkill /F /T): the watchdog is not in it, and puts it back
+  play-kill        started by `CubicHeroes --play` (RecompLauncher's, Heroic's, Steam's way: the game in the launcher's
+                   job), then CubicHeroes ended from outside -- the game ends with its job; the watchdog, which left
+                   the job, puts it back
   player-off       Windows' HDR switched off by the player while the game runs: left off, not switched on again
   player-on-again  off and on again by the player: theirs -- still on after the game
   move             the window moved to the SDR display: the primary back off; moved back: on again; off at the end
@@ -49,8 +52,8 @@ if os.name == "nt":
     k32 = ctypes.WinDLL("kernel32")
 
 SWAP = re.compile(r"window swapchain \d+x\d+, \d+ images, format \d+, present mode \w+, output (HDR10|scRGB|SDR)")
-SCENARIOS = ["start-stop", "borderless", "exclusive", "already-on", "crash", "tree-kill", "player-off",
-             "player-on-again", "move", "sdr-display", "earlier-session", "menu"]
+SCENARIOS = ["start-stop", "borderless", "exclusive", "already-on", "crash", "tree-kill", "play-kill",
+             "player-off", "player-on-again", "move", "sdr-display", "earlier-session", "menu"]
 
 
 # ---- the displays, read and switched by the test itself (DisplayConfig) -------------------------------------------
@@ -255,6 +258,13 @@ class Game:
     def watch_log(self):
         return open(self.wlog, encoding="utf-8", errors="replace").read() if os.path.exists(self.wlog) else ""
 
+    def watch_said(self, text, secs=5):
+        """the watchdog's log has text -- written once Windows' switch call has returned, after the display reads off"""
+        t = time.time()
+        while text not in self.watch_log() and time.time() - t < secs:
+            time.sleep(0.1)
+        return text in self.watch_log()
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -341,7 +351,7 @@ def main():
                 lines = g.hdr_lines()
                 check(any(ln.startswith("back off for") and "(the game ended)" in ln for ln in lines),
                       f"{name}: the game put it back itself: {lines}")
-                check("nothing to put back (the game put back" in g.watch_log(),
+                check(g.watch_said("nothing to put back (the game put back"),
                       f"{name}: the watchdog found nothing left to do")
             elif name == "already-on":
                 if not begin(name, True) or not check(g.start(), f"{name}: the game's window"):
@@ -369,11 +379,34 @@ def main():
                     ok = wait_hdr(P, False, 15)
                     check(ok, f"{name}: Windows HDR back off by the watchdog ({time.time() - t:.1f} s after the "
                           "game's end)")
-                    check("back off for" in g.watch_log(), f"{name}: the watchdog's log: "
+                    check(g.watch_said("back off for"), f"{name}: the watchdog's log: "
                           f"{g.watch_log().strip().splitlines()[-1:] or 'none'}")
                     ended(name, "the watchdog")
                 else:
                     g.p.kill()
+            elif name == "play-kill":
+                if not begin(name, False):
+                    continue
+                env = {k: v for k, v in os.environ.items() if not k.startswith(("DOTHEROES_", "PS3_", "PS3RECOMP_", "DIAG_"))}
+                env.update(DOTHEROES_HDR="on", DOTHEROES_DISPLAY_MODE="windowed", ALSOFT_DRIVERS="null")
+                g.t0 = time.time()
+                lp = subprocess.Popen([os.path.join(g.root, "CubicHeroes.exe"), "--play"], cwd=g.root, env=env,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if switched_on(name):
+                    time.sleep(3)
+                    check(len(game_processes()) == 2, f"{name}: the game and its watchdog running "
+                          f"({len(game_processes())} processes)")
+                    subprocess.run(["taskkill", "/F", "/PID", str(lp.pid)], capture_output=True)   # not /T: the job
+                    lp.wait(30)
+                    t = time.time()
+                    ok = wait_hdr(P, False, 15)
+                    check(ok, f"{name}: Windows HDR back off by the watchdog ({time.time() - t:.1f} s after "
+                          "CubicHeroes' end)")
+                    check(g.watch_said("back off for"), f"{name}: the watchdog's log: "
+                          f"{g.watch_log().strip().splitlines()[-1:] or 'none'}")
+                    ended(name, "the watchdog")
+                else:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(lp.pid)], capture_output=True)
             elif name in ("player-off", "player-on-again"):
                 if not begin(name, False) or not check(g.start(), f"{name}: the game's window"):
                     continue

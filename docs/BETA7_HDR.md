@@ -478,8 +478,10 @@ narrow exception to docs/PC_EXPERIENCE.md's "the monitor's mode is never changed
   and ends (`<install>/logs/hdr-watch.log`). It holds a named mutex while it runs; the game starts another if it ends
   early. With no watchdog running, the game does not switch. The one case it cannot cover: another program that
   starts the game inside a job object no process may leave, and ends the whole job -- the game and its watchdog
-  together; the next start of the game puts it back then (below). Cubic.Heroes' launcher starts the game outside any
-  job.
+  together; the next start of the game puts it back then (below). Cubic.Heroes' launcher's Play starts the game
+  outside any job; `CubicHeroes --play` (RecompLauncher's, Heroic's, Steam's way) puts it in a job of its own, so that
+  the game ends with CubicHeroes, and that job lets a process that asks leave it (JOB_OBJECT_LIMIT_BREAKAWAY_OK, since
+  the candidate after 50cc643): the watchdog leaves it.
 - **The game's own end:** a normal exit (the in-game Quit, the window closed) puts back what it switched before the
   process ends -- the window hidden first, a few seconds at most; whatever is left the watchdog finishes. An earlier
   session's record found at a start (a power loss, the watchdog stopped too) is put back then.
@@ -507,6 +509,11 @@ narrow exception to docs/PC_EXPERIENCE.md's "the monitor's mode is never changed
   - **already-on:** never switched, no record, still on after the game;
   - **crash** (the game's process terminated) and **tree-kill** (`taskkill /F /T`): put back by the watchdog 0.3 s
     after the game's end, no record, no process left;
+  - **play-kill** (19:38-19:40Z): the game started by `CubicHeroes --play`, then CubicHeroes ended from outside (the
+    game ends with its job): with 50cc643's launcher the watchdog was in that job and ended with it -- Windows' HDR
+    left on, the record left (the defect, found by the requalification's CLI stage: `--play`'s job had no
+    BREAKAWAY_OK); with the fixed launcher put back by the watchdog 0.4 s after CubicHeroes' end, no record, no
+    process left;
   - **player-off:** switched off in Windows while the game runs: kept off, said in the log, not in the record, off
     after the game; **player-on-again** (off, then on, by the player): on after the game;
   - **move:** the window moved to the SDR display: the HDR display back off 1.8 s later, the SDR display untouched
@@ -518,4 +525,5 @@ narrow exception to docs/PC_EXPERIENCE.md's "the monitor's mode is never changed
     on, off with it, the output SDR -> HDR10 -> SDR -> HDR10 -> SDR;
   - no crash or hang report.
   The first full run's one failure was the test's: it looked for the record's removal the moment the display read
-  off, 0.1 s before the game's switch call returned and removed it; the test waits for it now, and passes.
+  off, 0.1 s before the game's switch call returned and removed it; the test waits for it now (and for the watchdog's
+  log line, written likewise just after), and passes.
