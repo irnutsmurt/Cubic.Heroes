@@ -25,7 +25,7 @@ Everyone is welcome, whether you're playing on Windows or Linux!
 </p>
 
 <p align="center">
-  <a href="https://github.com/irnutsmurt/Cubic.Heroes/releases/tag/v0.2.0-beta.6"><b>Download the beta (0.2.0-beta.6: Windows and Linux)</b></a>
+  <a href="https://github.com/irnutsmurt/Cubic.Heroes/releases/tag/v0.2.0-beta.7"><b>Download the beta (0.2.0-beta.7: Windows and Linux)</b></a>
   &nbsp;·&nbsp; <a href="#installation">Installation</a>
   &nbsp;·&nbsp; <a href="https://discord.gg/ZcafYCYb7A">Discord</a>
   &nbsp;·&nbsp; <a href="https://github.com/irnutsmurt/Cubic.Heroes/issues/new/choose">Report a bug</a>
@@ -64,13 +64,13 @@ This project doesn't include the game or its keys, and doesn't say where to get 
 **Install**
 
 1. **Download** the package for your system from the
-   [release page](https://github.com/irnutsmurt/Cubic.Heroes/releases/tag/v0.2.0-beta.6):
+   [release page](https://github.com/irnutsmurt/Cubic.Heroes/releases/tag/v0.2.0-beta.7):
 
    | Your system | Download |
    |---|---|
-   | Windows 10 or 11 | `Cubic.Heroes-0.2.0-beta.6-windows-x86_64.zip` |
-   | Linux, most desktops | `Cubic.Heroes-0.2.0-beta.6-x86_64.AppImage` (needs FUSE, which most desktops have) |
-   | Linux without FUSE, or as a plain folder | `Cubic.Heroes-0.2.0-beta.6-linux-x86_64.tar.xz` |
+   | Windows 10 or 11 | `Cubic.Heroes-0.2.0-beta.7-windows-x86_64.zip` |
+   | Linux, most desktops | `Cubic.Heroes-0.2.0-beta.7-x86_64.AppImage` (needs FUSE, which most desktops have) |
+   | Linux without FUSE, or as a plain folder | `Cubic.Heroes-0.2.0-beta.7-linux-x86_64.tar.xz` |
 
 2. **Put it where the game should live.** Extract the zip or the tarball: it unpacks to a `Cubic.Heroes` folder, and
    that folder *is* the installation. The AppImage: put it in a folder of yours and make it executable
@@ -108,7 +108,8 @@ Every message and its fix: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). S
   with (Xbox, PlayStation, Switch, Steam, keyboard).
 - **The in-game menu**: hold **L3 + R3**, or press **F1** or **Esc**. The game pauses while it is open.
 - **Settings**: windowed, borderless or exclusive fullscreen; rendering resolution from 720p to 4K or custom; VSync;
-  frame limit from 30 (the original) to 240 fps or unlimited; volumes; a performance overlay.
+  frame limit from 30 (the original) to 240 fps or unlimited; HDR; depth of field strength, texture filtering, shadow
+  detail, ambient occlusion and scaling (the defaults keep the original look); volumes; a performance overlay.
 - **Other launchers**: Steam (**Add to Steam** in the launcher), Heroic, Lutris, Playnite and others (`--play`).
 
 Controls, every setting, other launchers and the command line: [docs/PLAYING.md](docs/PLAYING.md).
@@ -167,6 +168,12 @@ information.**
   audio and FFmpeg movies; every shader prepared before you play, so new places don't stutter.
 - **High frame rates**, with the game's timing corrected where it counted frames; **VSync** on or off.
 - **Any display mode and resolution**: windowed, borderless or exclusive fullscreen, rendering from 720p to 4K.
+- **HDR** (0.2.0-beta.7, optional): a real HDR signal -- HDR10 where the display and graphics driver offer it,
+  otherwise scRGB -- with the game's own brightest light, such as the sun on the water, fire pillars and fireballs,
+  above the normal brightness. On Windows the game turns Windows' HDR on for its display, and back off when it ends.
+- **Graphics options** (0.2.0-beta.7): depth of field strength down to off, anisotropic texture filtering, higher
+  shadow detail, ambient occlusion, and sharp or smooth scaling with supersampling; the defaults keep the original
+  look.
 - **Your own controls**, and **button prompts** throughout the game that match what you play with.
 - **An in-game settings menu** over the paused game, and **QUIT GAME** on the title menu.
 - **Characters** (0.2.0-beta.6): a character library for the heroes you build in the game's editor, character files
