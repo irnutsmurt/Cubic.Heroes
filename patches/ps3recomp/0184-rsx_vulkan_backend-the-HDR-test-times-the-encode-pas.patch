@@ -1,0 +1,112 @@
+From 5f27556658cf78ebd0efe37e75b4fc867e0cdb67 Mon Sep 17 00:00:00 2001
+From: giteaguy <73799093+irnutsmurt@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 07:25:10 -0800
+Subject: [PATCH] rsx_vulkan_backend: the HDR test times the encode pass on the
+ GPU; PS3RECOMP_VK_HDR_TEST_SIZE (beta.7 H1)
+
+PS3RECOMP_VK_HDR_TEST also times the encode with two timestamps -- the first written once every earlier command is
+done, so the frame's own copies are not counted -- and logs the mean of every 30. PS3RECOMP_VK_HDR_TEST_SIZE=WxH
+(timing only, no file written) encodes at that size with the frame scaled into it: an output's cost measured while
+the game renders small and the GPU is otherwise idle (the native renderer's second queue would else overlap it).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libs/video/rsx_vulkan_backend.c | 56 +++++++++++++++++++++++++++++++--
+ 1 file changed, 54 insertions(+), 2 deletions(-)
+
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index b45d617..4185ee0 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -2285,6 +2285,10 @@ typedef struct {
+     VkFramebuffer tfb;
+     vk_buffer tbuf;
+     u32 tw, th, tframe;
++    VkQueryPool tq;               /* the test's encode timed on the GPU (two timestamps) */
++    float tperiod;                /* ns a tick */
++    double tsum_ms;
++    u32 tcount;
+ } vk_hdr_t;
+ static vk_hdr_t s_hdr;
+ 
+@@ -2633,7 +2637,19 @@ static void vk_hdr_test_record(VkCommandBuffer cb)
+     s_hdr.tpending = 0;
+     if (!vk_hdr_test_on() || !s_vk.color.img || ((s_vk.presented + 1) % (u32)s_hdr.tevery)) return;
+     const VkFormat fmt = s_hdr.tmode == 1 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R16G16B16A16_SFLOAT;
+-    const u32 bpp = s_hdr.tmode == 1 ? 4u : 8u, w = s_vk.width, h = s_vk.height;
++    const u32 bpp = s_hdr.tmode == 1 ? 4u : 8u;
++    u32 w = s_vk.width, h = s_vk.height;
++    /* PS3RECOMP_VK_HDR_TEST_SIZE=WxH (timing only): the encode at that size, the frame scaled into it -- an output's
++     * cost measured while the game renders small (the GPU otherwise idle); no file is written then */
++    {
++        static int tsz = -1;
++        static u32 tsw, tsh;
++        if (tsz < 0) {
++            const char* e = getenv("PS3RECOMP_VK_HDR_TEST_SIZE");
++            tsz = e && sscanf(e, "%ux%u", &tsw, &tsh) == 2 && tsw >= 16 && tsh >= 16 && tsw <= 8192 && tsh <= 8192;
++        }
++        if (tsz) { w = tsw; h = tsh; }
++    }
+     if (vk_hdr_pipeline(2, fmt)) { s_hdr.tmode = -1; return; }
+     if (s_hdr.tw != w || s_hdr.th != h) {
+         vk_present_wait_gpu();
+@@ -2664,11 +2680,34 @@ static void vk_hdr_test_record(VkCommandBuffer cb)
+     pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+     VkImageCopy cp = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .extent = { w, h, 1 } };
+-    pvkCmdCopyImage(cb, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL, s_hdr.tsrc.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
++    if (w == s_vk.width && h == s_vk.height) {
++        pvkCmdCopyImage(cb, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL, s_hdr.tsrc.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
++    } else {   /* PS3RECOMP_VK_HDR_TEST_SIZE: scaled */
++        VkImageBlit bl = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++                           .srcOffsets = { { 0, 0, 0 }, { (int32_t)s_vk.width, (int32_t)s_vk.height, 1 } },
++                           .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++                           .dstOffsets = { { 0, 0, 0 }, { (int32_t)w, (int32_t)h, 1 } } };
++        pvkCmdBlitImage(cb, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL, s_hdr.tsrc.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                        1, &bl, VK_FILTER_LINEAR);
++    }
+     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+     pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
++    if (!s_hdr.tq) {   /* the encode's GPU time, two timestamps around it */
++        VkPhysicalDeviceProperties dp;
++        pvkGetPhysicalDeviceProperties(s_vk.phys, &dp);
++        VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++                                     .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
++        if (dp.limits.timestampPeriod > 0.0f && pvkCreateQueryPool(s_vk.device, &qi, NULL, &s_hdr.tq) == VK_SUCCESS)
++            s_hdr.tperiod = dp.limits.timestampPeriod;
++    }
++    if (s_hdr.tq) {
++        pvkCmdResetQueryPool(cb, s_hdr.tq, 0, 2);
++        /* written once all earlier commands are done (the frame's copies), so only the encode is timed */
++        pvkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, s_hdr.tq, 0);
++    }
+     vk_hdr_record(cb, 2, s_hdr.tfb, s_hdr.set_test, w, h, s_hdr.tmode);
++    if (s_hdr.tq) pvkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_hdr.tq, 1);
+     VkBufferImageCopy region = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { w, h, 1 } };
+     pvkCmdCopyImageToBuffer(cb, s_hdr.timg.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_hdr.tbuf.buf, 1, &region);
+     VkBufferMemoryBarrier host = { .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+@@ -2685,7 +2724,20 @@ static void vk_hdr_test_write(void)
+ {
+     if (!s_hdr.tpending) return;
+     s_hdr.tpending = 0;
++    if (s_hdr.tq) {   /* the encode's GPU time: averaged, said every 30 encodes */
++        uint64_t ts[2];
++        if (pvkGetQueryPoolResults(s_vk.device, s_hdr.tq, 0, 2, sizeof ts, ts, sizeof ts[0], VK_QUERY_RESULT_64_BIT) ==
++            VK_SUCCESS && ts[1] > ts[0]) {
++            s_hdr.tsum_ms += (double)(ts[1] - ts[0]) * s_hdr.tperiod / 1e6;
++            if (++s_hdr.tcount == 30) {
++                VK_LOG("HDR test: the encode pass, %ux%u, %.4f ms on the GPU (mean of 30)\n", s_hdr.tw, s_hdr.th,
++                       s_hdr.tsum_ms / 30.0);
++                s_hdr.tsum_ms = 0.0; s_hdr.tcount = 0;
++            }
++        }
++    }
+     if (!s_vk.present_readback || !s_vk.readback.ptr) return;
++    if (s_hdr.tw != s_vk.width || s_hdr.th != s_vk.height) return;   /* PS3RECOMP_VK_HDR_TEST_SIZE: timing only */
+     vk_invalidate(&s_hdr.tbuf);
+     char p[440];
+     snprintf(p, sizeof p, "%s_%u.hdrt", s_hdr.tpath, s_vk.presented);
+-- 
+2.56.0.windows.3
+

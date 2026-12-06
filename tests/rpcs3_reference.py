@@ -23,7 +23,11 @@ Metrics: fp16 targets, the mean |difference| a channel and the share of pixels a
 0.004 apart (and negative components, the sparkle's sign); 8-bit targets (the frame, A8R8G8B8 in the guest), the mean
 |difference| of 255 and the share more than 8 apart; the R5G6B5 reflection, the same in 8-bit units and the share
 more than 16 apart; the D24 shadow map, the mean |difference| over the rows RPCS3's copy holds (512 on: its first
-half is stale memory) and the share of texels within two steps of 2^-24.
+half is stale memory) and the share of texels within two steps of 2^-24. A target's "region" ([x0, y0, x1, y1]) limits
+its comparison to that box. Where a scene animates (beta.7, issue #20: the Flame Temple's fire, the Aqua Temple's
+water), an "f16stats" target compares statistics instead of pixels -- the box's mean and maximum (and the share of
+pixels above 1 and 4) in ours and RPCS3's -- against the scene's "bounds" for it: "mean_ratio" and "max_ratio" ([low,
+high], ours over RPCS3's), "max_abs" (ours at most).
 """
 import glob
 import gzip
@@ -38,6 +42,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MANIFEST = os.path.join(ROOT, "tests", "rpcs3_reference.json")
 REFDIR = os.path.join(ROOT, "build", "reference", "rpcs3")
+CAMERA_TOLERANCE = 0.02   # a run's camera against the reference's (the area's units): every scene places it exactly
 
 
 def manifest():
@@ -62,12 +67,62 @@ def f16_rows(raw, w, h, pitch, endian):
         yield struct.unpack(fmt, raw[y * pitch:y * pitch + w * 8])
 
 
+def region(t):
+    return t.get("region") or [0, 0, t["w"], t["h"]]
+
+
+def f16_stats(raw, t, pitch, endian):
+    """a box's statistics in an fp16 target: the mean of its colour components, the largest, and the share of pixels
+    with a component above 1 and above 4"""
+    x0, y0, x1, y1 = region(t)
+    tot = mx = 0.0
+    n = over1 = over4 = 0
+    for y, row in enumerate(f16_rows(raw, t["w"], t["h"], pitch, endian)):
+        if y < y0 or y >= y1:
+            continue
+        for x in range(x0 * 4, x1 * 4, 4):
+            c = [v if v == v else 0.0 for v in row[x:x + 3]]
+            m = max(c)
+            tot += c[0] + c[1] + c[2]
+            mx = max(mx, m)
+            over1 += m > 1.0
+            over4 += m > 4.0
+            n += 1
+    return {"mean": round(tot / (3 * n), 5), "max": round(mx, 4), "over1_pct": round(100.0 * over1 / n, 3),
+            "over4_pct": round(100.0 * over4 / n, 3)}
+
+
+def cmp_f16stats(a_raw, b_raw, t):
+    o, r = f16_stats(a_raw, t, t["w"] * 8, "<"), f16_stats(b_raw, t, t["pitch"], ">")
+    return {k: [o[k], r[k]] for k in o}
+
+
+def stats_outside(name, r, b):
+    """an f16stats target's figures against its bounds: the reasons it is outside them"""
+    out = []
+    (om, rm), (ox, rx) = r["mean"], r["max"]
+    for key, ours, theirs in (("mean_ratio", om, rm), ("max_ratio", ox, rx)):
+        if key in b:
+            ratio = ours / theirs if theirs else float("inf")
+            if not b[key][0] <= ratio <= b[key][1]:
+                out.append("%s %s %.3f (ours %s, RPCS3 %s) outside %s" % (name, key, ratio, ours, theirs, b[key]))
+    if "max_abs" in b and ox > b["max_abs"]:
+        out.append("%s max %s > %s" % (name, ox, b["max_abs"]))
+    for key in ("over1_pct", "over4_pct"):   # the share of pixels above 1 (4), ours at most
+        if key + "_max" in b and r[key][0] > b[key + "_max"]:
+            out.append("%s %s %s > %s" % (name, key, r[key][0], b[key + "_max"]))
+    return out
+
+
 def cmp_f16(a_raw, b_raw, t):
     w, h = t["w"], t["h"]
+    x0, y0, x1, y1 = region(t)
     tot = [0.0, 0.0, 0.0]
     far = negA = negB = 0
-    for ra, rb in zip(f16_rows(a_raw, w, h, w * 8, "<"), f16_rows(b_raw, w, h, t["pitch"], ">")):
-        for x in range(0, w * 4, 4):
+    for y, (ra, rb) in enumerate(zip(f16_rows(a_raw, w, h, w * 8, "<"), f16_rows(b_raw, w, h, t["pitch"], ">"))):
+        if y < y0 or y >= y1:
+            continue
+        for x in range(x0 * 4, x1 * 4, 4):
             m = 0.0
             for k in range(3):
                 a, b = ra[x + k], rb[x + k]
@@ -77,7 +132,7 @@ def cmp_f16(a_raw, b_raw, t):
                 negA += a < 0
                 negB += b < 0
             far += m > 0.004
-    n = w * h
+    n = (x1 - x0) * (y1 - y0)
     return {"mean": [round(v / n, 5) for v in tot], "far_pct": round(100.0 * far / n, 3), "neg_ours": negA, "neg_rpcs3": negB}
 
 
@@ -151,6 +206,8 @@ def check(scene, dump, quiet=False):
         kind = t["kind"]
         if kind == "f16":
             r = cmp_f16(a, b, t)
+        elif kind == "f16stats":
+            r = cmp_f16stats(a, b, t)
         elif kind == "argb8":
             r = cmp_argb8(a, b, t)
         elif kind == "r565":
@@ -167,6 +224,9 @@ def check(scene, dump, quiet=False):
         a = acc.get(name)
         if r.get("missing"):
             worse.append("%s: no dump" % name)
+            continue
+        if kinds[name] == "f16stats":   # against RPCS3's own figures, within the scene's bounds -- no accepted figures
+            worse += stats_outside(name, r, m.get("bounds", {}).get(name, {}))
             continue
         if not a:
             continue
@@ -235,7 +295,16 @@ def run(scene, binary, tag, extra):
         st = open(os.path.join(dst, "state.txt")).read().split("\n")
         last = [ln for ln in st if ln.strip()][-1].split() if st else []
         if len(last) > 3:
-            print("camera %s %s (reference %s %s)" % (last[2], last[3], m["camera"][0], m["camera"][1]))
+            print("camera %s %s (reference %s)" % (last[2], last[3], " ".join(map(str, m["camera"])) or "not read"))
+            # beta.7: a camera off the reference's changes the whole picture -- the scene's placement, not the rendering:
+            # not compared (CAMERA_TOLERANCE in the area's units)
+            if m["camera"]:
+                dx, dz = float(last[2]) - m["camera"][0], float(last[3]) - m["camera"][1]
+                if abs(dx) > CAMERA_TOLERANCE or abs(dz) > CAMERA_TOLERANCE:
+                    why = ("camera off the reference by (%.2f, %.2f): the scene's placement, not the rendering -- not "
+                           "compared" % (dx, dz))
+                    print("  " + why)
+                    return {}, [why]
     return check(scene, dump)
 
 

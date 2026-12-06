@@ -1,0 +1,25 @@
+# the Settings rows' stepping (beta.7 integration): two rows changed one after the other -- Shadow detail (Standard)
+# to High, Ambient occlusion (Off; the row below it) to On -- and the launcher closed at once: both saved
+until 200000 PLAY
+wait 30
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+until 20000 Graphics
+expect Graphics
+down
+wait 20
+seek 8000 down Standard
+expect Standard
+right
+expect High
+down
+expect Off
+right
+expect On
+quit

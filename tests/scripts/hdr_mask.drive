@@ -1,0 +1,38 @@
+# beta.7 HDR H2: where the highlights may apply -- run with DOTHEROES_HDR_HIGHLIGHTS_TEST=flat (the highest gain wherever
+# the finished picture is still the composite's, or a fade of it) and PS3RECOMP_VK_HDR_TEST=<mode>:<path>:0: the castle
+# front with its HUD, the game's menu open, its map open, and an area change caught in its fade. In each capture the
+# HUD, the menu's panels and the map must be unbrightened (tests/hdr_mask_check.py). Offscreen.
+#! saves build/checkpoints/castle-front
+#! env DOTHEROES_DEVELOPER_MODE=1 DOTHEROES_NATIVE_CD=1 DOTHEROES_NATIVE_SOLVER=1,2,4,5,6 GCM_WRAP_LAP=1
+#! env DOTHEROES_PRESENT_ONCE=1 DOTHEROES_DEV_STATE=1 DOTHEROES_DEV_KEYS=1 DOTHEROES_DEV_CANT_DIE=1 PS3_VERBOSE=0
+#! env SHOT_EVERY=0 DUMP=0
+#! secs 300
+include ../scenarios/common.drive
+
+log TitleMovie 120
+sleep 5
+call continue
+state life>0 60
+sleep 8
+dev nodeath on
+dev invulnerable on
+devpage 60 soft ifany
+sleep 3
+touch hdrtest.trigger
+sleep 2
+press TRIANGLE
+sleep 2
+touch hdrtest.trigger
+sleep 2
+press TRIANGLE
+sleep 2
+press L1
+sleep 2
+touch hdrtest.trigger
+sleep 2
+press L1
+sleep 3
+devtry warp Field_1 -gDebug @150
+sleep 0.4
+touch hdrtest.trigger
+sleep 8

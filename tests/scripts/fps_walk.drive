@@ -1,0 +1,31 @@
+# Frame-rate checks (beta.7; tests/fps_walk.py): the hero's walk at the frame rate given -- four 1 s walks down and back
+# up at the castle front (fps_check.drive's route), the hero every 4 ms (DOTHEROES_DEV_PLAYER_LOG: his position).
+# With DOTHEROES_STEP_CARRY=0 the game's own truncation, for comparison.
+#   DOTHEROES_FPS=144 DRIVE=tests/scripts/fps_walk.drive ... tests/boot_smoke.py
+#! saves build/checkpoints/castle-front
+#! env DOTHEROES_DEVELOPER_MODE=1 DOTHEROES_NATIVE_CD=1 DOTHEROES_NATIVE_SOLVER=1,2,4,5,6 GCM_WRAP_LAP=1
+#! env DOTHEROES_PRESENT_ONCE=1 DOTHEROES_DEV_STATE=1 DOTHEROES_DEV_KEYS=1 DOTHEROES_DEV_PLAYER_LOG=1
+#! env DIAG_FRAMES=frames.log PS3_VERBOSE=0 SHOT_EVERY=0 DUMP=0
+#! secs 240
+
+include ../scenarios/common.drive
+
+log TitleMovie 120
+sleep 5
+call continue
+state life>0,area==17 90
+sleep 3
+dev nodeath on
+dev invulnerable on
+sleep 2
+loop 4
+  touch mark.trigger
+  hold DOWN 1
+  touch mark.trigger
+  sleep 1.5
+  touch mark.trigger
+  hold UP 1
+  touch mark.trigger
+  sleep 1.5
+end
+sleep 1

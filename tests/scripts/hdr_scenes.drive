@@ -1,0 +1,109 @@
+# beta.7 HDR H2: the scenes the highlights are judged on, one HDR test capture each -- PS3RECOMP_VK_HDR_TEST=
+# <mode>:<path>:0 writes the frame after each `touch hdrtest.trigger`, its 8-bit picture and its HDR encode
+# (tests/hdr_compare.py). The castle front (and the Flame Wand's fireball, there and in a dark dungeon), two fields, the
+# castle's interior, two dark dungeons, the Flame Temple's entrance (issue #20's fire pillar) and two of its rooms, the
+# Aqua Temple's entrance pool and second room, the Flame Temple's guardian (fireballs) three times and the last enemy
+# three times. Offscreen.
+#! saves build/checkpoints/castle-front
+#! env DOTHEROES_DEVELOPER_MODE=1 DOTHEROES_NATIVE_CD=1 DOTHEROES_NATIVE_SOLVER=1,2,4,5,6 GCM_WRAP_LAP=1
+#! env DOTHEROES_PRESENT_ONCE=1 DOTHEROES_DEV_STATE=1 DOTHEROES_DEV_KEYS=1 DOTHEROES_DEV_CANT_DIE=1 PS3_VERBOSE=0
+#! env SHOT_EVERY=0 DUMP=0
+#! secs 900
+include ../scenarios/common.drive
+
+log TitleMovie 120
+sleep 5
+call continue
+state life>0 60
+sleep 8
+dev nodeath on
+dev invulnerable on
+devpage 60 soft ifany
+sleep 3
+devtry items all
+touch hdrtest.trigger
+sleep 3
+# the Flame Wand (the game's FIRE_ROD, item 62: the save holds no other sub-weapon -- R2 puts it on the item button,
+# CIRCLE casts), its fireball caught in flight
+dev give 62
+devtry maxmagic 20
+devtry magic 20
+press R2
+sleep 1
+press CIRCLE
+sleep 0.3
+touch hdrtest.trigger
+sleep 2
+press CIRCLE
+sleep 0.6
+touch hdrtest.trigger
+sleep 2
+devtry warp Field_1 -gDebug @150
+sleep 8
+touch hdrtest.trigger
+sleep 3
+devtry warp Field_5 -gDebug @150
+sleep 8
+touch hdrtest.trigger
+sleep 3
+devtry warp D_80_2 -gDebug @150
+sleep 8
+touch hdrtest.trigger
+sleep 3
+devtry warp D_1_1_1 -gDebug @150
+sleep 8
+touch hdrtest.trigger
+sleep 3
+devpage 30 soft ifany
+sleep 2
+devtry magic 20
+press CIRCLE
+sleep 0.3
+touch hdrtest.trigger
+sleep 3
+devtry warp D_1_2 -gDebug @150
+sleep 8
+touch hdrtest.trigger
+sleep 3
+devtry warp D_5_1_1 -gDebug @150
+sleep 12
+touch hdrtest.trigger
+sleep 3
+devtry warp D_5_1_2 -gDebug @150
+sleep 8
+touch hdrtest.trigger
+sleep 3
+devtry warp D_5_1_3 -gDebug @150
+sleep 8
+touch hdrtest.trigger
+sleep 3
+devtry warp D_4_1_1 -gDebug @150
+sleep 8
+touch hdrtest.trigger
+sleep 3
+devtry warp D_4_1_2 -gDebug @150
+sleep 8
+touch hdrtest.trigger
+sleep 3
+dev progress set 16
+dev boss temple5 @150
+sleep 2
+devpage 420 soft
+sleep 12
+touch hdrtest.trigger
+sleep 6
+touch hdrtest.trigger
+sleep 6
+touch hdrtest.trigger
+sleep 3
+dev progress set 24
+dev boss last @150
+sleep 2
+devpage 420 soft
+sleep 15
+touch hdrtest.trigger
+sleep 7
+touch hdrtest.trigger
+sleep 7
+touch hdrtest.trigger
+sleep 3

@@ -1,0 +1,725 @@
+From f40f44d69752a42f3d4a0d5a2caea3a27bc7c4a9 Mon Sep 17 00:00:00 2001
+From: giteaguy <73799093+irnutsmurt@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 13:47:51 -0800
+Subject: [PATCH] rsx_vulkan_backend: HDR highlights -- a native renderer's
+ gain map applied by the encode (beta.7 H2)
+
+A native renderer may hand over, with each frame it presents (rsx_vk_bridge_present_gain, between _prepare and
+_submit), a gain map: an R16 float image at the size of the image the frame was scaled from, the part of it the frame
+covers, and the highest gain. The encode pass multiplies the frame's picture, decoded to linear light, by the map's
+gain (one factor for the three channels: the picture's colour kept), only inside the frame's place in the output and
+never under the host's overlays drawn that present (the regions they are copied to are noted, up to four; more: no
+gain). No map, or HDR out: the encode as before (H1). The descriptor set's second binding holds the map, or the
+picture itself when there is none (a map the renderer has let go is never left bound). The metadata's content light
+level is the paper white times the highest gain, within the display's peak. rsx_vulkan_backend_hdr_headroom: the
+window's display's peak over the paper white, for the renderer's highest gain.
+
+The offscreen HDR test (PS3RECOMP_VK_HDR_TEST=<mode>:<path>:<n>) applies the map too; n 0 encodes the frame after each
+hdrtest.trigger file in the working directory (a drive's `touch`), removing it; its file is version 2, the highest gain
+after the paper white (0: no map).
+---
+ libs/video/rsx_vulkan_backend.c               | 167 ++++++++++--
+ libs/video/rsx_vulkan_backend.h               |   2 +
+ libs/video/rsx_vulkan_bridge.h                |   3 +
+ libs/video/vulkan/rsx_vk_hdr_encode.frag      |  31 ++-
+ .../video/vulkan/rsx_vk_hdr_encode_frag.spv.h | 247 ++++++++++++------
+ 5 files changed, 334 insertions(+), 116 deletions(-)
+
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 15b1eff..ef0b17e 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -2279,6 +2279,17 @@ typedef struct {
+     int failed;                   /* an HDR swapchain's objects could not be made: SDR from then on */
+     int said;                     /* "HDR asked, not offered": said once */
+     float said_paper;             /* the paper white last said in the log while HDR is out (0: none since HDR began) */
++    /* H2, the highlights: the gain map a native renderer hands over with each frame (rsx_vk_bridge_present_gain) --
++     * R16 float, >= 1, at the size of the image the frame was scaled from; none: exactly H1 */
++    VkImageView gview;
++    VkImageLayout glayout;
++    float gu, gv, gpeak;          /* the part of the map the frame covers; the strength's highest gain (metadata) */
++    VkImageView gbound_win, gbound_test;   /* what binding 1 of each set holds now */
++    VkSampler gsmp;               /* linear */
++    float meta_gain;              /* the highest gain the metadata last gave */
++    u32 nrect;                    /* the host's overlays drawn over this present's frame: no gain under them */
++    int rect_all;                 /* more than fit: no gain this present */
++    float rect[4][4];
+     /* the offscreen test (PS3RECOMP_VK_HDR_TEST) */
+     int tmode, tevery, tpending;
+     char tpath[400];
+@@ -2334,6 +2345,14 @@ static float vk_hdr_paper(void)
+     return w >= 40.0f && w <= 2000.0f ? w : 203.0f;
+ }
+ 
++/* dotheroes beta.7 HDR H2: the window's display's peak (the system's figure, advisory) over the paper white -- the room
++ * above it the highlights may use; 0 when HDR is out or either is unknown. Any thread. */
++float rsx_vulkan_backend_hdr_headroom(void)
++{
++    const float peak = s_hdr.os_peak, paper = vk_hdr_paper();
++    return __atomic_load_n(&s_hdr.on, __ATOMIC_ACQUIRE) && peak > 0.0f && paper > 0.0f ? peak / paper : 0.0f;
++}
++
+ /* what the system says of the display the window is mostly on. Windows: DXGI (IDXGIOutput6::GetDesc1) -- its colour
+  * space G2084/P2020 when Windows' HDR is on for it, its luminance range from the EDID -- and DisplayConfig's SDR white
+  * level (1000 = 80 nits). The surface's format list cannot tell: it lists HDR formats with HDR off (the RTX 3070).
+@@ -2423,12 +2442,15 @@ static int vk_hdr_objects(void)
+     VK_CHECK(pvkCreateShaderModule(s_vk.device, &smi, NULL, &s_hdr.vs), "vkCreateShaderModule (HDR)");
+     smi.codeSize = sizeof rsx_vk_hdr_encode_frag_spv; smi.pCode = rsx_vk_hdr_encode_frag_spv;
+     VK_CHECK(pvkCreateShaderModule(s_vk.device, &smi, NULL, &s_hdr.fs), "vkCreateShaderModule (HDR)");
+-    VkDescriptorSetLayoutBinding bind = { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+-                                          .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT };
++    VkDescriptorSetLayoutBinding bind[2] = {   /* the picture; H2's gain map */
++        { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
++          .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
++        { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
++          .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT } };
+     VkDescriptorSetLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+-                                            .bindingCount = 1, .pBindings = &bind };
++                                            .bindingCount = 2, .pBindings = bind };
+     VK_CHECK(pvkCreateDescriptorSetLayout(s_vk.device, &lci, NULL, &s_hdr.dsl), "vkCreateDescriptorSetLayout (HDR)");
+-    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 };
++    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 };
+     VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                        .maxSets = 2, .poolSizeCount = 1, .pPoolSizes = &ps };
+     VK_CHECK(pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_hdr.dpool), "vkCreateDescriptorPool (HDR)");
+@@ -2438,7 +2460,7 @@ static int vk_hdr_objects(void)
+                                         .descriptorPool = s_hdr.dpool, .descriptorSetCount = 2, .pSetLayouts = two };
+     VK_CHECK(pvkAllocateDescriptorSets(s_vk.device, &dai, sets), "vkAllocateDescriptorSets (HDR)");
+     s_hdr.set_win = sets[0]; s_hdr.set_test = sets[1];
+-    VkPushConstantRange pcr = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4 * sizeof(float) };
++    VkPushConstantRange pcr = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, 28 * sizeof(float) };   /* rsx_vk_hdr_encode.frag's */
+     VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                         .setLayoutCount = 1, .pSetLayouts = &s_hdr.dsl,
+                                         .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
+@@ -2450,6 +2472,8 @@ static int vk_hdr_objects(void)
+                                 .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                 .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.0f };
+     VK_CHECK(pvkCreateSampler(s_vk.device, &sci, NULL, &s_hdr.smp), "vkCreateSampler (HDR)");
++    sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;   /* H2: the gain map, at the source's size, filtered as scaled */
++    VK_CHECK(pvkCreateSampler(s_vk.device, &sci, NULL, &s_hdr.gsmp), "vkCreateSampler (HDR gain)");
+     s_hdr.objects = 1;
+     return 0;
+ }
+@@ -2517,17 +2541,55 @@ static int vk_hdr_pipeline(int slot, VkFormat fmt)
+     return 0;
+ }
+ 
+-static void vk_hdr_bind(VkDescriptorSet set, VkImageView view, VkImageLayout layout)
++static void vk_hdr_bind_at(VkDescriptorSet set, u32 binding, VkImageView view, VkImageLayout layout)
+ {
+-    VkDescriptorImageInfo ii = { s_hdr.smp, view, layout };
+-    VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0,
++    VkDescriptorImageInfo ii = { binding ? s_hdr.gsmp : s_hdr.smp, view, layout };
++    VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = binding,
+                                .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                .pImageInfo = &ii };
+     pvkUpdateDescriptorSets(s_vk.device, 1, &w, 0, NULL);
+ }
+ 
+-/* the encode: the 8-bit picture `set` names into the framebuffer fb (w x h); mode 1 HDR10, 2 scRGB */
+-static void vk_hdr_record(VkCommandBuffer cb, int slot, VkFramebuffer fb, VkDescriptorSet set, u32 w, u32 h, int mode)
++/* the picture at binding 0; binding 1 (H2's gain map) the picture too until a map is handed over -- a valid image,
++ * never sampled without a map */
++static void vk_hdr_bind(VkDescriptorSet set, VkImageView view, VkImageLayout layout)
++{
++    vk_hdr_bind_at(set, 0, view, layout);
++    vk_hdr_bind_at(set, 1, view, layout);
++    if (set == s_hdr.set_win) s_hdr.gbound_win = VK_NULL_HANDLE;
++    else s_hdr.gbound_test = VK_NULL_HANDLE;
++}
++
++/* H2: this frame's gain map at binding 1 of `set` (the set idle: its last use waited for), or the set's picture
++ * (`picture`) again when there is none -- a map the renderer has let go may be destroyed; 1 when a map is in use */
++static int vk_hdr_gain_bind(VkDescriptorSet set, VkImageView* bound, VkImageView picture)
++{
++    if (!s_hdr.gview) {
++        if (*bound) { vk_hdr_bind_at(set, 1, picture, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); *bound = VK_NULL_HANDLE; }
++        return 0;
++    }
++    if (*bound != s_hdr.gview) {
++        vk_hdr_bind_at(set, 1, s_hdr.gview, s_hdr.glayout);
++        *bound = s_hdr.gview;
++    }
++    return 1;
++}
++
++/* H2: a host overlay drawn over the frame (a region copied into the compose image): no gain there */
++static void vk_hdr_overlay(const VkBufferImageCopy* r)
++{
++    if (!s_hdr.on) return;
++    if (s_hdr.nrect >= 4) { s_hdr.rect_all = 1; return; }
++    float* q = s_hdr.rect[s_hdr.nrect++];
++    q[0] = (float)r->imageOffset.x; q[1] = (float)r->imageOffset.y;
++    q[2] = (float)(r->imageOffset.x + (int32_t)r->imageExtent.width);
++    q[3] = (float)(r->imageOffset.y + (int32_t)r->imageExtent.height);
++}
++
++/* the encode: the 8-bit picture `set` names into the framebuffer fb (w x h); mode 1 HDR10, 2 scRGB. H2: with a gain
++ * map in use (gain), the frame at x0..x1, y0..y1 of the output and the host's overlays noted this present excluded */
++static void vk_hdr_record(VkCommandBuffer cb, int slot, VkFramebuffer fb, VkDescriptorSet set, u32 w, u32 h, int mode,
++                          int gain, float x0, float y0, float x1, float y1)
+ {
+     VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = s_hdr.rp[slot],
+                                   .framebuffer = fb, .renderArea = { { 0, 0 }, { w, h } } };
+@@ -2538,12 +2600,31 @@ static void vk_hdr_record(VkCommandBuffer cb, int slot, VkFramebuffer fb, VkDesc
+     pvkCmdSetViewport(cb, 0, 1, &v);
+     pvkCmdSetScissor(cb, 0, 1, &sc);
+     pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_hdr.layout, 0, 1, &set, 0, NULL);
+-    const float pc[4] = { (float)mode, vk_hdr_paper(), 0.0f, 0.0f };
++    float pc[28];
++    memset(pc, 0, sizeof pc);
++    pc[0] = (float)mode; pc[1] = vk_hdr_paper();
++    if (gain && !s_hdr.rect_all && x1 > x0 && y1 > y0) {
++        pc[2] = 1.0f; pc[3] = (float)s_hdr.nrect;
++        pc[4] = x0; pc[5] = y0; pc[6] = x1; pc[7] = y1;
++        pc[8] = s_hdr.gu; pc[9] = s_hdr.gv;
++        memcpy(pc + 12, s_hdr.rect, sizeof s_hdr.rect);
++    }
+     pvkCmdPushConstants(cb, s_hdr.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
+     pvkCmdDraw(cb, 3, 1, 0, 0);
+     pvkCmdEndRenderPass(cb);
+ }
+ 
++/* H2: the gain map, written by the native renderer in an earlier submission (completed), read by the encode */
++static void vk_hdr_gain_barrier(VkCommandBuffer cb)
++{
++    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++                           .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
++                                            VK_ACCESS_TRANSFER_WRITE_BIT,
++                           .dstAccessMask = VK_ACCESS_SHADER_READ_BIT };
++    pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb,
++                          0, NULL, 0, NULL);
++}
++
+ /* an image of ours released without the engine's flush (the device idle, or the present's own) */
+ static void vk_hdr_free_image(vk_image* im)
+ {
+@@ -2568,7 +2649,8 @@ static void vk_hdr_release_swapchain(void)
+ }
+ 
+ /* the metadata (VK_EXT_hdr_metadata, where enabled): BT.709's primaries (the picture's), the display's range, the
+- * content's brightest the paper white (nothing above it in H1) */
++ * content's brightest the paper white (H1), or the paper white times the highlights' highest gain (H2) -- within the
++ * display's peak where it is known; the frame average the paper white */
+ static void vk_hdr_metadata(void)
+ {
+     if (!s_hdr.meta_ok || !s_hdr.set_meta || !s_vk.swapchain) return;
+@@ -2582,8 +2664,15 @@ static void vk_hdr_metadata(void)
+         .displayPrimaryBlue = { 0.150f, 0.060f }, .whitePoint = { 0.3127f, 0.3290f },
+         .maxLuminance = peak > paper ? peak : paper, .minLuminance = minl > 0.0f ? minl : 0.0f,
+         .maxContentLightLevel = paper, .maxFrameAverageLightLevel = paper };
++    const float g = s_hdr.gview && s_hdr.gpeak > 1.0f ? s_hdr.gpeak : 1.0f;
++    if (g > 1.0f) {
++        float cll = paper * g;
++        if (peak > paper && cll > peak) cll = peak;
++        md.maxContentLightLevel = cll;
++    }
+     s_hdr.set_meta(s_vk.device, 1, &s_vk.swapchain, &md);
+     s_hdr.meta_paper = paper;
++    s_hdr.meta_gain = g;
+ }
+ 
+ /* a new HDR swapchain's objects: the compose image at its size, a view and framebuffer per image, the metadata */
+@@ -2612,7 +2701,8 @@ static int vk_hdr_swapchain_made(VkFormat fmt, int mode, VkExtent2D ext, u32 n)
+     return 0;
+ }
+ 
+-/* PS3RECOMP_VK_HDR_TEST=hdr10|scrgb:<path>:<n>: parsed once (the path may hold a drive's colon) */
++/* PS3RECOMP_VK_HDR_TEST=hdr10|scrgb:<path>:<n>: parsed once (the path may hold a drive's colon); n 0 (H2): the frame
++ * after each `hdrtest.trigger` file in the working directory (a drive's `touch`), the file removed */
+ static int vk_hdr_test_on(void)
+ {
+     if (s_hdr.tmode) return s_hdr.tmode > 0;
+@@ -2623,12 +2713,14 @@ static int vk_hdr_test_on(void)
+     if (!c1 || c2 == c1 || (size_t)(c2 - c1 - 1) >= sizeof s_hdr.tpath) return 0;
+     const int m = !strncmp(e, "hdr10:", 6) ? 1 : !strncmp(e, "scrgb:", 6) ? 2 : 0;
+     const int every = atoi(c2 + 1);
+-    if (!m || every < 1) return 0;
++    if (!m || every < 0) return 0;
+     memcpy(s_hdr.tpath, c1 + 1, (size_t)(c2 - c1 - 1));
+     s_hdr.tpath[c2 - c1 - 1] = 0;
+     s_hdr.tmode = m; s_hdr.tevery = every;
+-    VK_LOG("HDR test: every %dth frame also encoded offscreen (%s) to %s_<frame>.hdrt\n", every,
+-           m == 1 ? "HDR10" : "scRGB", s_hdr.tpath);
++    if (every) VK_LOG("HDR test: every %dth frame also encoded offscreen (%s) to %s_<frame>.hdrt\n", every,
++                      m == 1 ? "HDR10" : "scRGB", s_hdr.tpath);
++    else VK_LOG("HDR test: the frame after each hdrtest.trigger (the working directory) also encoded offscreen (%s) "
++                "to %s_<frame>.hdrt\n", m == 1 ? "HDR10" : "scRGB", s_hdr.tpath);
+     return 1;
+ }
+ 
+@@ -2637,7 +2729,8 @@ static int vk_hdr_test_on(void)
+ static void vk_hdr_test_record(VkCommandBuffer cb)
+ {
+     s_hdr.tpending = 0;
+-    if (!vk_hdr_test_on() || !s_vk.color.img || ((s_vk.presented + 1) % (u32)s_hdr.tevery)) return;
++    if (!vk_hdr_test_on() || !s_vk.color.img) return;
++    if (s_hdr.tevery ? ((s_vk.presented + 1) % (u32)s_hdr.tevery) != 0 : remove("hdrtest.trigger") != 0) return;
+     const VkFormat fmt = s_hdr.tmode == 1 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R16G16B16A16_SFLOAT;
+     const u32 bpp = s_hdr.tmode == 1 ? 4u : 8u;
+     u32 w = s_vk.width, h = s_vk.height;
+@@ -2708,7 +2801,14 @@ static void vk_hdr_test_record(VkCommandBuffer cb)
+         /* written once all earlier commands are done (the frame's copies), so only the encode is timed */
+         pvkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, s_hdr.tq, 0);
+     }
+-    vk_hdr_record(cb, 2, s_hdr.tfb, s_hdr.set_test, w, h, s_hdr.tmode);
++    {   /* H2: the frame's gain map, over the whole test image (no overlays in it) */
++        const u32 n = s_hdr.nrect; const int all = s_hdr.rect_all;
++        s_hdr.nrect = 0; s_hdr.rect_all = 0;
++        const int g = vk_hdr_gain_bind(s_hdr.set_test, &s_hdr.gbound_test, s_hdr.tsrc.view);
++        if (g) vk_hdr_gain_barrier(cb);
++        vk_hdr_record(cb, 2, s_hdr.tfb, s_hdr.set_test, w, h, s_hdr.tmode, g, 0.0f, 0.0f, (float)w, (float)h);
++        s_hdr.nrect = n; s_hdr.rect_all = all;
++    }
+     if (s_hdr.tq) pvkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_hdr.tq, 1);
+     VkBufferImageCopy region = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { w, h, 1 } };
+     pvkCmdCopyImageToBuffer(cb, s_hdr.timg.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_hdr.tbuf.buf, 1, &region);
+@@ -2720,8 +2820,9 @@ static void vk_hdr_test_record(VkCommandBuffer cb)
+     s_hdr.tpending = 1;
+ }
+ 
+-/* the test's file: "HDRT", version 1, mode, width, height, the paper white (float), the 8-bit picture (RGBA, the
+- * frame's readback) and the encoded pixels (A2B10G10R10 words or RGBA half floats) */
++/* the test's file: "HDRT", version 2, mode, width, height, the paper white (float), the highlights' highest gain
++ * (float; 0: no gain map), the 8-bit picture (RGBA, the frame's readback) and the encoded pixels (A2B10G10R10 words
++ * or RGBA half floats) */
+ static void vk_hdr_test_write(void)
+ {
+     if (!s_hdr.tpending) return;
+@@ -2745,7 +2846,8 @@ static void vk_hdr_test_write(void)
+     snprintf(p, sizeof p, "%s_%u.hdrt", s_hdr.tpath, s_vk.presented);
+     FILE* f = fopen(p, "wb");
+     if (!f) return;
+-    const u32 hdr[5] = { 1u, (u32)s_hdr.tmode, s_hdr.tw, s_hdr.th, vk_hdr_fbits(vk_hdr_paper()) };
++    const u32 hdr[6] = { 2u, (u32)s_hdr.tmode, s_hdr.tw, s_hdr.th, vk_hdr_fbits(vk_hdr_paper()),
++                         vk_hdr_fbits(s_hdr.gview ? s_hdr.gpeak : 0.0f) };
+     fwrite("HDRT", 1, 4, f);
+     fwrite(hdr, sizeof hdr, 1, f);
+     fwrite(s_vk.readback.ptr, 1, (size_t)s_hdr.tw * s_hdr.th * 4, f);
+@@ -3177,6 +3279,7 @@ static void vk_osd_box_draw(VkCommandBuffer cb, u32 idx, const char* text, vk_os
+     };
+     pvkCmdCopyBufferToImage(cb, st->buf.buf, vk_out_image(idx),
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
++    vk_hdr_overlay(&region);
+ }
+ 
+ static void vk_osd_draw(VkCommandBuffer cb, u32 idx)
+@@ -3289,6 +3392,7 @@ static void vk_osd_list_draw(VkCommandBuffer cb, u32 idx)
+     };
+     pvkCmdCopyBufferToImage(cb, s_olist.buf.buf, vk_out_image(idx),
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
++    vk_hdr_overlay(&region);
+     __atomic_store_n(&g_ps3_osd_list.drawn, L.rev, __ATOMIC_RELEASE);
+ }
+ 
+@@ -3390,6 +3494,7 @@ static int vk_osd_saves_draw(VkCommandBuffer cb, u32 idx)
+     };
+     pvkCmdCopyBufferToImage(cb, s_osaves.buf.buf, vk_out_image(idx),
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
++    vk_hdr_overlay(&region);
+     __atomic_store_n(&g_ps3_osd_saves.drawn, s_osaves.rev, __ATOMIC_RELEASE);
+     return 1;
+ }
+@@ -3471,6 +3576,7 @@ static int vk_osd_menu_draw(VkCommandBuffer cb, u32 idx)
+     pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+     VkBufferImageCopy region = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { W, H, 1 } };
+     pvkCmdCopyBufferToImage(cb, s_omenu.buf.buf, vk_out_image(idx), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
++    vk_hdr_overlay(&region);
+     __atomic_store_n(&M->drawn, rev, __ATOMIC_RELEASE);
+     return 1;
+ }
+@@ -3561,6 +3667,7 @@ static void vk_osd_fps_draw(VkCommandBuffer cb, u32 idx)
+     };
+     pvkCmdCopyBufferToImage(cb, s_fps.buf.buf, vk_out_image(idx),
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
++    vk_hdr_overlay(&region);
+ }
+ 
+ static void vk_present_window(void)
+@@ -3625,6 +3732,7 @@ static void vk_present_window(void)
+     pvkCmdBlitImage(cb, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL,
+                     vk_out_image(idx), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     1, &blit, VK_FILTER_LINEAR);
++    s_hdr.nrect = 0; s_hdr.rect_all = 0;   /* H2: the overlays drawn from here on */
+     vk_osd_draw(cb, idx);
+     vk_osd_fps_draw(cb, idx);
+     /* PS3_SAVES_TEST_NODRAW=1 (tests): a host dialog's picture never drawn, as when the drawing has stalled --
+@@ -3647,9 +3755,12 @@ static void vk_present_window(void)
+             s_hdr.said_paper = paper;
+             VK_LOG("HDR output: paper white %.0f nits\n", paper);
+         }
+-        if (s_hdr.meta_ok && paper != s_hdr.meta_paper) vk_hdr_metadata();
++        const int gain = vk_hdr_gain_bind(s_hdr.set_win, &s_hdr.gbound_win, s_hdr.compose.view);
++        if (gain) vk_hdr_gain_barrier(cb);
++        if (s_hdr.meta_ok && (paper != s_hdr.meta_paper || (gain ? s_hdr.gpeak : 1.0f) != s_hdr.meta_gain))
++            vk_hdr_metadata();
+         vk_hdr_record(cb, hdr == 1 ? 0 : 1, s_hdr.fbs[idx], s_hdr.set_win, s_vk.sc_extent.width,
+-                      s_vk.sc_extent.height, hdr);
++                      s_vk.sc_extent.height, hdr, gain, (float)dx0, (float)dy0, (float)dx1, (float)dy1);
+     } else {
+     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+     b.dstAccessMask = 0;
+@@ -7431,6 +7542,16 @@ void rsx_vk_bridge_present_submit(VkSemaphore wait, int finish_now)
+ /* The prepare taken, nothing to present after all: the mutex back. */
+ void rsx_vk_bridge_present_cancel(void) { vk_mutex_unlock(&s_vk.present_mu); }
+ 
++/* dotheroes beta.7 HDR H2: between _prepare and _submit (the present mutex held), the highlights' gain map for this
++ * frame -- an R16 float image of the native renderer's, sampled in `layout`, the frame covering its 0..u, 0..v; its
++ * highest gain (the metadata) -- or none (view 0): the frame encoded as H1. The renderer keeps the image unchanged
++ * until its next _prepare returns (the window present of this frame done by then). */
++void rsx_vk_bridge_present_gain(VkImageView view, VkImageLayout layout, float u, float v, float peak_gain)
++{
++    s_hdr.gview = view; s_hdr.glayout = layout;
++    s_hdr.gu = u; s_hdr.gv = v; s_hdr.gpeak = peak_gain;
++}
++
+ u32 rsx_vulkan_backend_presented_center(void)
+ {
+     return s_vk.presented ? (0xFF000000u | s_vk.last_center) : 0u;
+diff --git a/libs/video/rsx_vulkan_backend.h b/libs/video/rsx_vulkan_backend.h
+index 00f1778..9640331 100644
+--- a/libs/video/rsx_vulkan_backend.h
++++ b/libs/video/rsx_vulkan_backend.h
+@@ -89,6 +89,8 @@ void rsx_vulkan_backend_request_display(int mode, int vsync);
+ void rsx_vulkan_backend_request_hdr(int mode, float paper_nits, float peak_nits, float min_nits);
+ /* the window's output now: 0 SDR, 1 HDR10, 2 scRGB */
+ int rsx_vulkan_backend_hdr_state(void);
++/* dotheroes beta.7 HDR H2: the window's display's peak over the paper white, 0 when HDR is out or unknown. */
++float rsx_vulkan_backend_hdr_headroom(void);
+ int  rsx_vulkan_backend_window_mode(void);
+ 
+ /* Read the frame back to host memory (and to PS3RECOMP_VK_DUMP if set), and
+diff --git a/libs/video/rsx_vulkan_bridge.h b/libs/video/rsx_vulkan_bridge.h
+index 430c6bd..012c666 100644
+--- a/libs/video/rsx_vulkan_bridge.h
++++ b/libs/video/rsx_vulkan_bridge.h
+@@ -99,6 +99,9 @@ int rsx_vk_bridge_present_prepare_sized(VkImage* target, u32 want_w, u32 want_h,
+ void rsx_vk_bridge_output_size(u32* w, u32* h);
+ void rsx_vk_bridge_present_submit(VkSemaphore wait, int finish_now);
+ void rsx_vk_bridge_present_cancel(void);
++/* dotheroes beta.7 HDR H2: the highlights' gain map for the frame being presented (between _prepare and _submit), or
++ * none (view 0); see rsx_vulkan_backend.c. */
++void rsx_vk_bridge_present_gain(VkImageView view, VkImageLayout layout, float u, float v, float peak_gain);
+ 
+ /* Semaphores signalled so far, and how many did not fit (dropped: a bug). */
+ unsigned long long rsx_vk_bridge_signals(unsigned long long* lost);
+diff --git a/libs/video/vulkan/rsx_vk_hdr_encode.frag b/libs/video/vulkan/rsx_vk_hdr_encode.frag
+index ce37285..c5209f8 100644
+--- a/libs/video/vulkan/rsx_vk_hdr_encode.frag
++++ b/libs/video/vulkan/rsx_vk_hdr_encode.frag
+@@ -6,12 +6,17 @@
+ //   scaled by the paper white (nits);
+ //   HDR10 (mode 1): BT.709 to BT.2020 primaries (ITU-R BT.2087), then the PQ curve (SMPTE ST 2084) of nits / 10000;
+ //   scRGB (mode 2): linear BT.709, 1.0 = 80 nits (the compositor encodes).
+-// Nothing is ever brighter than the paper white here: highlights above it are a later stage.
++// H2 (the highlights): where the native renderer hands over a gain map with the frame, the game's picture is
++// multiplied by it in linear light -- 1 everywhere but the scene's highlights (above 1 only where the composite's own
++// 16-bit scene value lies beyond the game's tone curve's knee), never under the host's overlays and never outside the
++// frame. The picture's colour (the game's) is kept: one factor for the three channels. No map: exactly H1.
+ layout(set = 0, binding = 0) uniform sampler2D u_picture;
++layout(set = 0, binding = 1) uniform sampler2D u_gain;
+ layout(push_constant) uniform Encode {
+-    float mode;        // 1 HDR10, 2 scRGB
+-    float paper_nits;  // the paper white
+-    float pad0, pad1;
++    vec4 p0;        // mode (1 HDR10, 2 scRGB), the paper white (nits), the gain map in use (1), the overlays' count
++    vec4 frame;     // the frame's place in the output, pixels: x0, y0, x1, y1
++    vec4 uvs;       // the part of the gain map the frame covers (u, v scale), 0, 0
++    vec4 rect[4];   // the overlays drawn over the frame, pixels: x0, y0, x1, y1
+ } pc;
+ layout(location = 0) out vec4 o_col;
+ 
+@@ -23,17 +28,27 @@ vec3 pq_encode(vec3 nits)
+     return pow((c1 + c2 * y) / (1.0 + c3 * y), vec3(m2));
+ }
+ 
++float highlight_gain(vec2 p)
++{
++    if (pc.p0.z < 0.5 || any(lessThan(p, pc.frame.xy)) || any(greaterThanEqual(p, pc.frame.zw))) return 1.0;
++    const int n = int(pc.p0.w);
++    for (int i = 0; i < 4; i++)
++        if (i < n && all(greaterThanEqual(p, pc.rect[i].xy)) && all(lessThan(p, pc.rect[i].zw))) return 1.0;
++    const vec2 uv = (p - pc.frame.xy) / (pc.frame.zw - pc.frame.xy) * pc.uvs.xy;
++    return max(texture(u_gain, uv).r, 1.0);
++}
++
+ void main()
+ {
+     vec3 v = texelFetch(u_picture, ivec2(gl_FragCoord.xy), 0).rgb;
+-    vec3 lin = pow(max(v, vec3(0.0)), vec3(2.2));
+-    if (pc.mode < 1.5) {
++    vec3 lin = pow(max(v, vec3(0.0)), vec3(2.2)) * highlight_gain(gl_FragCoord.xy);
++    if (pc.p0.x < 1.5) {
+         // BT.709 -> BT.2020 (columns: the contribution of R, G and B)
+         const mat3 to2020 = mat3(0.6274040, 0.0690970, 0.0163916,
+                                  0.3292820, 0.9195400, 0.0880132,
+                                  0.0433136, 0.0113612, 0.8955950);
+-        o_col = vec4(pq_encode(to2020 * lin * pc.paper_nits), 1.0);
++        o_col = vec4(pq_encode(to2020 * lin * pc.p0.y), 1.0);
+     } else {
+-        o_col = vec4(lin * (pc.paper_nits / 80.0), 1.0);
++        o_col = vec4(lin * (pc.p0.y / 80.0), 1.0);
+     }
+ }
+diff --git a/libs/video/vulkan/rsx_vk_hdr_encode_frag.spv.h b/libs/video/vulkan/rsx_vk_hdr_encode_frag.spv.h
+index e3dedf2..f7fe1c9 100644
+--- a/libs/video/vulkan/rsx_vk_hdr_encode_frag.spv.h
++++ b/libs/video/vulkan/rsx_vk_hdr_encode_frag.spv.h
+@@ -1,92 +1,169 @@
+     // 1116.6.0
+      #pragma once
+ const uint32_t rsx_vk_hdr_encode_frag_spv[] = {
+-    0x07230203,0x00010000,0x0008000b,0x00000077,0x00000000,0x00020011,0x00000001,0x0006000b,
++    0x07230203,0x00010000,0x0008000b,0x000000eb,0x00000000,0x00020011,0x00000001,0x0006000b,
+     0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,0x00000000,0x00000001,
+-    0x0007000f,0x00000004,0x00000004,0x6e69616d,0x00000000,0x00000033,0x00000051,0x00030010,
++    0x0007000f,0x00000004,0x00000004,0x6e69616d,0x00000000,0x000000aa,0x000000c5,0x00030010,
+     0x00000004,0x00000007,0x00030003,0x00000002,0x000001c2,0x00040005,0x00000004,0x6e69616d,
+     0x00000000,0x00060005,0x0000000b,0x655f7170,0x646f636e,0x66762865,0x00003b33,0x00040005,
+-    0x0000000a,0x7374696e,0x00000000,0x00030005,0x0000000d,0x00000079,0x00030005,0x0000002b,
+-    0x00000076,0x00050005,0x0000002f,0x69705f75,0x72757463,0x00000065,0x00060005,0x00000033,
+-    0x465f6c67,0x43676172,0x64726f6f,0x00000000,0x00030005,0x0000003e,0x006e696c,0x00040005,
+-    0x00000045,0x6f636e45,0x00006564,0x00050006,0x00000045,0x00000000,0x65646f6d,0x00000000,
+-    0x00060006,0x00000045,0x00000001,0x65706170,0x696e5f72,0x00007374,0x00050006,0x00000045,
+-    0x00000002,0x30646170,0x00000000,0x00050006,0x00000045,0x00000003,0x31646170,0x00000000,
+-    0x00030005,0x00000047,0x00006370,0x00040005,0x00000051,0x6f635f6f,0x0000006c,0x00040005,
+-    0x00000066,0x61726170,0x0000006d,0x00040047,0x0000002f,0x00000021,0x00000000,0x00040047,
+-    0x0000002f,0x00000022,0x00000000,0x00040047,0x00000033,0x0000000b,0x0000000f,0x00030047,
+-    0x00000045,0x00000002,0x00050048,0x00000045,0x00000000,0x00000023,0x00000000,0x00050048,
+-    0x00000045,0x00000001,0x00000023,0x00000004,0x00050048,0x00000045,0x00000002,0x00000023,
+-    0x00000008,0x00050048,0x00000045,0x00000003,0x00000023,0x0000000c,0x00040047,0x00000051,
+-    0x0000001e,0x00000000,0x00020013,0x00000002,0x00030021,0x00000003,0x00000002,0x00030016,
+-    0x00000006,0x00000020,0x00040017,0x00000007,0x00000006,0x00000003,0x00040020,0x00000008,
+-    0x00000007,0x00000007,0x00040021,0x00000009,0x00000007,0x00000008,0x0004002b,0x00000006,
+-    0x0000000f,0x461c4000,0x0004002b,0x00000006,0x00000012,0x00000000,0x0004002b,0x00000006,
+-    0x00000013,0x3f800000,0x0004002b,0x00000006,0x00000017,0x3e232000,0x0006002c,0x00000007,
+-    0x00000018,0x00000017,0x00000017,0x00000017,0x0004002b,0x00000006,0x0000001a,0x3f560000,
+-    0x0004002b,0x00000006,0x0000001b,0x4196d000,0x0004002b,0x00000006,0x00000020,0x41958000,
+-    0x0004002b,0x00000006,0x00000026,0x429db000,0x0006002c,0x00000007,0x00000027,0x00000026,
+-    0x00000026,0x00000026,0x00090019,0x0000002c,0x00000006,0x00000001,0x00000000,0x00000000,
+-    0x00000000,0x00000001,0x00000000,0x0003001b,0x0000002d,0x0000002c,0x00040020,0x0000002e,
+-    0x00000000,0x0000002d,0x0004003b,0x0000002e,0x0000002f,0x00000000,0x00040017,0x00000031,
+-    0x00000006,0x00000004,0x00040020,0x00000032,0x00000001,0x00000031,0x0004003b,0x00000032,
+-    0x00000033,0x00000001,0x00040017,0x00000034,0x00000006,0x00000002,0x00040015,0x00000037,
+-    0x00000020,0x00000001,0x00040017,0x00000038,0x00000037,0x00000002,0x0004002b,0x00000037,
+-    0x0000003a,0x00000000,0x0006002c,0x00000007,0x00000040,0x00000012,0x00000012,0x00000012,
+-    0x0004002b,0x00000006,0x00000042,0x400ccccd,0x0006002c,0x00000007,0x00000043,0x00000042,
+-    0x00000042,0x00000042,0x0006001e,0x00000045,0x00000006,0x00000006,0x00000006,0x00000006,
+-    0x00040020,0x00000046,0x00000009,0x00000045,0x0004003b,0x00000046,0x00000047,0x00000009,
+-    0x00040020,0x00000048,0x00000009,0x00000006,0x0004002b,0x00000006,0x0000004b,0x3fc00000,
+-    0x00020014,0x0000004c,0x00040020,0x00000050,0x00000003,0x00000031,0x0004003b,0x00000050,
+-    0x00000051,0x00000003,0x00040018,0x00000052,0x00000007,0x00000003,0x0004002b,0x00000006,
+-    0x00000053,0x3f209d8c,0x0004002b,0x00000006,0x00000054,0x3d8d82ba,0x0004002b,0x00000006,
+-    0x00000055,0x3c8647ad,0x0006002c,0x00000007,0x00000056,0x00000053,0x00000054,0x00000055,
+-    0x0004002b,0x00000006,0x00000057,0x3ea897a6,0x0004002b,0x00000006,0x00000058,0x3f6b66f9,
+-    0x0004002b,0x00000006,0x00000059,0x3db44044,0x0006002c,0x00000007,0x0000005a,0x00000057,
+-    0x00000058,0x00000059,0x0004002b,0x00000006,0x0000005b,0x3d31699a,0x0004002b,0x00000006,
+-    0x0000005c,0x3c3a2454,0x0004002b,0x00000006,0x0000005d,0x3f6545b7,0x0006002c,0x00000007,
+-    0x0000005e,0x0000005b,0x0000005c,0x0000005d,0x0006002c,0x00000052,0x0000005f,0x00000056,
+-    0x0000005a,0x0000005e,0x0004002b,0x00000037,0x00000062,0x00000001,0x0004002b,0x00000006,
+-    0x00000070,0x42a00000,0x00050036,0x00000002,0x00000004,0x00000000,0x00000003,0x000200f8,
+-    0x00000005,0x0004003b,0x00000008,0x0000002b,0x00000007,0x0004003b,0x00000008,0x0000003e,
+-    0x00000007,0x0004003b,0x00000008,0x00000066,0x00000007,0x0004003d,0x0000002d,0x00000030,
+-    0x0000002f,0x0004003d,0x00000031,0x00000035,0x00000033,0x0007004f,0x00000034,0x00000036,
+-    0x00000035,0x00000035,0x00000000,0x00000001,0x0004006e,0x00000038,0x00000039,0x00000036,
+-    0x00040064,0x0000002c,0x0000003b,0x00000030,0x0007005f,0x00000031,0x0000003c,0x0000003b,
+-    0x00000039,0x00000002,0x0000003a,0x0008004f,0x00000007,0x0000003d,0x0000003c,0x0000003c,
+-    0x00000000,0x00000001,0x00000002,0x0003003e,0x0000002b,0x0000003d,0x0004003d,0x00000007,
+-    0x0000003f,0x0000002b,0x0007000c,0x00000007,0x00000041,0x00000001,0x00000028,0x0000003f,
+-    0x00000040,0x0007000c,0x00000007,0x00000044,0x00000001,0x0000001a,0x00000041,0x00000043,
+-    0x0003003e,0x0000003e,0x00000044,0x00050041,0x00000048,0x00000049,0x00000047,0x0000003a,
+-    0x0004003d,0x00000006,0x0000004a,0x00000049,0x000500b8,0x0000004c,0x0000004d,0x0000004a,
+-    0x0000004b,0x000300f7,0x0000004f,0x00000000,0x000400fa,0x0000004d,0x0000004e,0x0000006c,
+-    0x000200f8,0x0000004e,0x0004003d,0x00000007,0x00000060,0x0000003e,0x00050091,0x00000007,
+-    0x00000061,0x0000005f,0x00000060,0x00050041,0x00000048,0x00000063,0x00000047,0x00000062,
+-    0x0004003d,0x00000006,0x00000064,0x00000063,0x0005008e,0x00000007,0x00000065,0x00000061,
+-    0x00000064,0x0003003e,0x00000066,0x00000065,0x00050039,0x00000007,0x00000067,0x0000000b,
+-    0x00000066,0x00050051,0x00000006,0x00000068,0x00000067,0x00000000,0x00050051,0x00000006,
+-    0x00000069,0x00000067,0x00000001,0x00050051,0x00000006,0x0000006a,0x00000067,0x00000002,
+-    0x00070050,0x00000031,0x0000006b,0x00000068,0x00000069,0x0000006a,0x00000013,0x0003003e,
+-    0x00000051,0x0000006b,0x000200f9,0x0000004f,0x000200f8,0x0000006c,0x0004003d,0x00000007,
+-    0x0000006d,0x0000003e,0x00050041,0x00000048,0x0000006e,0x00000047,0x00000062,0x0004003d,
+-    0x00000006,0x0000006f,0x0000006e,0x00050088,0x00000006,0x00000071,0x0000006f,0x00000070,
+-    0x0005008e,0x00000007,0x00000072,0x0000006d,0x00000071,0x00050051,0x00000006,0x00000073,
+-    0x00000072,0x00000000,0x00050051,0x00000006,0x00000074,0x00000072,0x00000001,0x00050051,
+-    0x00000006,0x00000075,0x00000072,0x00000002,0x00070050,0x00000031,0x00000076,0x00000073,
+-    0x00000074,0x00000075,0x00000013,0x0003003e,0x00000051,0x00000076,0x000200f9,0x0000004f,
+-    0x000200f8,0x0000004f,0x000100fd,0x00010038,0x00050036,0x00000007,0x0000000b,0x00000000,
+-    0x00000009,0x00030037,0x00000008,0x0000000a,0x000200f8,0x0000000c,0x0004003b,0x00000008,
+-    0x0000000d,0x00000007,0x0004003d,0x00000007,0x0000000e,0x0000000a,0x00060050,0x00000007,
+-    0x00000010,0x0000000f,0x0000000f,0x0000000f,0x00050088,0x00000007,0x00000011,0x0000000e,
+-    0x00000010,0x00060050,0x00000007,0x00000014,0x00000012,0x00000012,0x00000012,0x00060050,
+-    0x00000007,0x00000015,0x00000013,0x00000013,0x00000013,0x0008000c,0x00000007,0x00000016,
+-    0x00000001,0x0000002b,0x00000011,0x00000014,0x00000015,0x0007000c,0x00000007,0x00000019,
+-    0x00000001,0x0000001a,0x00000016,0x00000018,0x0003003e,0x0000000d,0x00000019,0x0004003d,
+-    0x00000007,0x0000001c,0x0000000d,0x0005008e,0x00000007,0x0000001d,0x0000001c,0x0000001b,
+-    0x00060050,0x00000007,0x0000001e,0x0000001a,0x0000001a,0x0000001a,0x00050081,0x00000007,
+-    0x0000001f,0x0000001e,0x0000001d,0x0004003d,0x00000007,0x00000021,0x0000000d,0x0005008e,
+-    0x00000007,0x00000022,0x00000021,0x00000020,0x00060050,0x00000007,0x00000023,0x00000013,
+-    0x00000013,0x00000013,0x00050081,0x00000007,0x00000024,0x00000023,0x00000022,0x00050088,
+-    0x00000007,0x00000025,0x0000001f,0x00000024,0x0007000c,0x00000007,0x00000028,0x00000001,
+-    0x0000001a,0x00000025,0x00000027,0x000200fe,0x00000028,0x00010038
++    0x0000000a,0x7374696e,0x00000000,0x00070005,0x00000011,0x68676968,0x6867696c,0x61675f74,
++    0x76286e69,0x003b3266,0x00030005,0x00000010,0x00000070,0x00030005,0x00000013,0x00000079,
++    0x00040005,0x00000036,0x6f636e45,0x00006564,0x00040006,0x00000036,0x00000000,0x00003070,
++    0x00050006,0x00000036,0x00000001,0x6d617266,0x00000065,0x00040006,0x00000036,0x00000002,
++    0x00737675,0x00050006,0x00000036,0x00000003,0x74636572,0x00000000,0x00030005,0x00000038,
++    0x00006370,0x00030005,0x0000005c,0x0000006e,0x00030005,0x00000061,0x00000069,0x00030005,
++    0x00000087,0x00007675,0x00040005,0x0000009d,0x61675f75,0x00006e69,0x00030005,0x000000a6,
++    0x00000076,0x00050005,0x000000a7,0x69705f75,0x72757463,0x00000065,0x00060005,0x000000aa,
++    0x465f6c67,0x43676172,0x64726f6f,0x00000000,0x00030005,0x000000b2,0x006e696c,0x00040005,
++    0x000000b9,0x61726170,0x0000006d,0x00040005,0x000000c5,0x6f635f6f,0x0000006c,0x00040005,
++    0x000000da,0x61726170,0x0000006d,0x00040047,0x00000035,0x00000006,0x00000010,0x00030047,
++    0x00000036,0x00000002,0x00050048,0x00000036,0x00000000,0x00000023,0x00000000,0x00050048,
++    0x00000036,0x00000001,0x00000023,0x00000010,0x00050048,0x00000036,0x00000002,0x00000023,
++    0x00000020,0x00050048,0x00000036,0x00000003,0x00000023,0x00000030,0x00040047,0x0000009d,
++    0x00000021,0x00000001,0x00040047,0x0000009d,0x00000022,0x00000000,0x00040047,0x000000a7,
++    0x00000021,0x00000000,0x00040047,0x000000a7,0x00000022,0x00000000,0x00040047,0x000000aa,
++    0x0000000b,0x0000000f,0x00040047,0x000000c5,0x0000001e,0x00000000,0x00020013,0x00000002,
++    0x00030021,0x00000003,0x00000002,0x00030016,0x00000006,0x00000020,0x00040017,0x00000007,
++    0x00000006,0x00000003,0x00040020,0x00000008,0x00000007,0x00000007,0x00040021,0x00000009,
++    0x00000007,0x00000008,0x00040017,0x0000000d,0x00000006,0x00000002,0x00040020,0x0000000e,
++    0x00000007,0x0000000d,0x00040021,0x0000000f,0x00000006,0x0000000e,0x0004002b,0x00000006,
++    0x00000015,0x461c4000,0x0004002b,0x00000006,0x00000018,0x00000000,0x0004002b,0x00000006,
++    0x00000019,0x3f800000,0x0004002b,0x00000006,0x0000001d,0x3e232000,0x0006002c,0x00000007,
++    0x0000001e,0x0000001d,0x0000001d,0x0000001d,0x0004002b,0x00000006,0x00000020,0x3f560000,
++    0x0004002b,0x00000006,0x00000021,0x4196d000,0x0004002b,0x00000006,0x00000026,0x41958000,
++    0x0004002b,0x00000006,0x0000002c,0x429db000,0x0006002c,0x00000007,0x0000002d,0x0000002c,
++    0x0000002c,0x0000002c,0x00020014,0x00000031,0x00040017,0x00000032,0x00000006,0x00000004,
++    0x00040015,0x00000033,0x00000020,0x00000000,0x0004002b,0x00000033,0x00000034,0x00000004,
++    0x0004001c,0x00000035,0x00000032,0x00000034,0x0006001e,0x00000036,0x00000032,0x00000032,
++    0x00000032,0x00000035,0x00040020,0x00000037,0x00000009,0x00000036,0x0004003b,0x00000037,
++    0x00000038,0x00000009,0x00040015,0x00000039,0x00000020,0x00000001,0x0004002b,0x00000039,
++    0x0000003a,0x00000000,0x0004002b,0x00000033,0x0000003b,0x00000002,0x00040020,0x0000003c,
++    0x00000009,0x00000006,0x0004002b,0x00000006,0x0000003f,0x3f000000,0x0004002b,0x00000039,
++    0x00000045,0x00000001,0x00040020,0x00000046,0x00000009,0x00000032,0x00040017,0x0000004a,
++    0x00000031,0x00000002,0x00040020,0x0000005b,0x00000007,0x00000039,0x0004002b,0x00000033,
++    0x0000005d,0x00000003,0x0004002b,0x00000039,0x00000068,0x00000004,0x0004002b,0x00000039,
++    0x00000070,0x00000003,0x0004002b,0x00000039,0x00000095,0x00000002,0x00090019,0x0000009a,
++    0x00000006,0x00000001,0x00000000,0x00000000,0x00000000,0x00000001,0x00000000,0x0003001b,
++    0x0000009b,0x0000009a,0x00040020,0x0000009c,0x00000000,0x0000009b,0x0004003b,0x0000009c,
++    0x0000009d,0x00000000,0x0004002b,0x00000033,0x000000a1,0x00000000,0x0004003b,0x0000009c,
++    0x000000a7,0x00000000,0x00040020,0x000000a9,0x00000001,0x00000032,0x0004003b,0x000000a9,
++    0x000000aa,0x00000001,0x00040017,0x000000ad,0x00000039,0x00000002,0x0006002c,0x00000007,
++    0x000000b4,0x00000018,0x00000018,0x00000018,0x0004002b,0x00000006,0x000000b6,0x400ccccd,
++    0x0006002c,0x00000007,0x000000b7,0x000000b6,0x000000b6,0x000000b6,0x0004002b,0x00000006,
++    0x000000c0,0x3fc00000,0x00040020,0x000000c4,0x00000003,0x00000032,0x0004003b,0x000000c4,
++    0x000000c5,0x00000003,0x00040018,0x000000c6,0x00000007,0x00000003,0x0004002b,0x00000006,
++    0x000000c7,0x3f209d8c,0x0004002b,0x00000006,0x000000c8,0x3d8d82ba,0x0004002b,0x00000006,
++    0x000000c9,0x3c8647ad,0x0006002c,0x00000007,0x000000ca,0x000000c7,0x000000c8,0x000000c9,
++    0x0004002b,0x00000006,0x000000cb,0x3ea897a6,0x0004002b,0x00000006,0x000000cc,0x3f6b66f9,
++    0x0004002b,0x00000006,0x000000cd,0x3db44044,0x0006002c,0x00000007,0x000000ce,0x000000cb,
++    0x000000cc,0x000000cd,0x0004002b,0x00000006,0x000000cf,0x3d31699a,0x0004002b,0x00000006,
++    0x000000d0,0x3c3a2454,0x0004002b,0x00000006,0x000000d1,0x3f6545b7,0x0006002c,0x00000007,
++    0x000000d2,0x000000cf,0x000000d0,0x000000d1,0x0006002c,0x000000c6,0x000000d3,0x000000ca,
++    0x000000ce,0x000000d2,0x0004002b,0x00000033,0x000000d6,0x00000001,0x0004002b,0x00000006,
++    0x000000e4,0x42a00000,0x00050036,0x00000002,0x00000004,0x00000000,0x00000003,0x000200f8,
++    0x00000005,0x0004003b,0x00000008,0x000000a6,0x00000007,0x0004003b,0x00000008,0x000000b2,
++    0x00000007,0x0004003b,0x0000000e,0x000000b9,0x00000007,0x0004003b,0x00000008,0x000000da,
++    0x00000007,0x0004003d,0x0000009b,0x000000a8,0x000000a7,0x0004003d,0x00000032,0x000000ab,
++    0x000000aa,0x0007004f,0x0000000d,0x000000ac,0x000000ab,0x000000ab,0x00000000,0x00000001,
++    0x0004006e,0x000000ad,0x000000ae,0x000000ac,0x00040064,0x0000009a,0x000000af,0x000000a8,
++    0x0007005f,0x00000032,0x000000b0,0x000000af,0x000000ae,0x00000002,0x0000003a,0x0008004f,
++    0x00000007,0x000000b1,0x000000b0,0x000000b0,0x00000000,0x00000001,0x00000002,0x0003003e,
++    0x000000a6,0x000000b1,0x0004003d,0x00000007,0x000000b3,0x000000a6,0x0007000c,0x00000007,
++    0x000000b5,0x00000001,0x00000028,0x000000b3,0x000000b4,0x0007000c,0x00000007,0x000000b8,
++    0x00000001,0x0000001a,0x000000b5,0x000000b7,0x0004003d,0x00000032,0x000000ba,0x000000aa,
++    0x0007004f,0x0000000d,0x000000bb,0x000000ba,0x000000ba,0x00000000,0x00000001,0x0003003e,
++    0x000000b9,0x000000bb,0x00050039,0x00000006,0x000000bc,0x00000011,0x000000b9,0x0005008e,
++    0x00000007,0x000000bd,0x000000b8,0x000000bc,0x0003003e,0x000000b2,0x000000bd,0x00060041,
++    0x0000003c,0x000000be,0x00000038,0x0000003a,0x000000a1,0x0004003d,0x00000006,0x000000bf,
++    0x000000be,0x000500b8,0x00000031,0x000000c1,0x000000bf,0x000000c0,0x000300f7,0x000000c3,
++    0x00000000,0x000400fa,0x000000c1,0x000000c2,0x000000e0,0x000200f8,0x000000c2,0x0004003d,
++    0x00000007,0x000000d4,0x000000b2,0x00050091,0x00000007,0x000000d5,0x000000d3,0x000000d4,
++    0x00060041,0x0000003c,0x000000d7,0x00000038,0x0000003a,0x000000d6,0x0004003d,0x00000006,
++    0x000000d8,0x000000d7,0x0005008e,0x00000007,0x000000d9,0x000000d5,0x000000d8,0x0003003e,
++    0x000000da,0x000000d9,0x00050039,0x00000007,0x000000db,0x0000000b,0x000000da,0x00050051,
++    0x00000006,0x000000dc,0x000000db,0x00000000,0x00050051,0x00000006,0x000000dd,0x000000db,
++    0x00000001,0x00050051,0x00000006,0x000000de,0x000000db,0x00000002,0x00070050,0x00000032,
++    0x000000df,0x000000dc,0x000000dd,0x000000de,0x00000019,0x0003003e,0x000000c5,0x000000df,
++    0x000200f9,0x000000c3,0x000200f8,0x000000e0,0x0004003d,0x00000007,0x000000e1,0x000000b2,
++    0x00060041,0x0000003c,0x000000e2,0x00000038,0x0000003a,0x000000d6,0x0004003d,0x00000006,
++    0x000000e3,0x000000e2,0x00050088,0x00000006,0x000000e5,0x000000e3,0x000000e4,0x0005008e,
++    0x00000007,0x000000e6,0x000000e1,0x000000e5,0x00050051,0x00000006,0x000000e7,0x000000e6,
++    0x00000000,0x00050051,0x00000006,0x000000e8,0x000000e6,0x00000001,0x00050051,0x00000006,
++    0x000000e9,0x000000e6,0x00000002,0x00070050,0x00000032,0x000000ea,0x000000e7,0x000000e8,
++    0x000000e9,0x00000019,0x0003003e,0x000000c5,0x000000ea,0x000200f9,0x000000c3,0x000200f8,
++    0x000000c3,0x000100fd,0x00010038,0x00050036,0x00000007,0x0000000b,0x00000000,0x00000009,
++    0x00030037,0x00000008,0x0000000a,0x000200f8,0x0000000c,0x0004003b,0x00000008,0x00000013,
++    0x00000007,0x0004003d,0x00000007,0x00000014,0x0000000a,0x00060050,0x00000007,0x00000016,
++    0x00000015,0x00000015,0x00000015,0x00050088,0x00000007,0x00000017,0x00000014,0x00000016,
++    0x00060050,0x00000007,0x0000001a,0x00000018,0x00000018,0x00000018,0x00060050,0x00000007,
++    0x0000001b,0x00000019,0x00000019,0x00000019,0x0008000c,0x00000007,0x0000001c,0x00000001,
++    0x0000002b,0x00000017,0x0000001a,0x0000001b,0x0007000c,0x00000007,0x0000001f,0x00000001,
++    0x0000001a,0x0000001c,0x0000001e,0x0003003e,0x00000013,0x0000001f,0x0004003d,0x00000007,
++    0x00000022,0x00000013,0x0005008e,0x00000007,0x00000023,0x00000022,0x00000021,0x00060050,
++    0x00000007,0x00000024,0x00000020,0x00000020,0x00000020,0x00050081,0x00000007,0x00000025,
++    0x00000024,0x00000023,0x0004003d,0x00000007,0x00000027,0x00000013,0x0005008e,0x00000007,
++    0x00000028,0x00000027,0x00000026,0x00060050,0x00000007,0x00000029,0x00000019,0x00000019,
++    0x00000019,0x00050081,0x00000007,0x0000002a,0x00000029,0x00000028,0x00050088,0x00000007,
++    0x0000002b,0x00000025,0x0000002a,0x0007000c,0x00000007,0x0000002e,0x00000001,0x0000001a,
++    0x0000002b,0x0000002d,0x000200fe,0x0000002e,0x00010038,0x00050036,0x00000006,0x00000011,
++    0x00000000,0x0000000f,0x00030037,0x0000000e,0x00000010,0x000200f8,0x00000012,0x0004003b,
++    0x0000005b,0x0000005c,0x00000007,0x0004003b,0x0000005b,0x00000061,0x00000007,0x0004003b,
++    0x0000000e,0x00000087,0x00000007,0x00060041,0x0000003c,0x0000003d,0x00000038,0x0000003a,
++    0x0000003b,0x0004003d,0x00000006,0x0000003e,0x0000003d,0x000500b8,0x00000031,0x00000040,
++    0x0000003e,0x0000003f,0x000400a8,0x00000031,0x00000041,0x00000040,0x000300f7,0x00000043,
++    0x00000000,0x000400fa,0x00000041,0x00000042,0x00000043,0x000200f8,0x00000042,0x0004003d,
++    0x0000000d,0x00000044,0x00000010,0x00050041,0x00000046,0x00000047,0x00000038,0x00000045,
++    0x0004003d,0x00000032,0x00000048,0x00000047,0x0007004f,0x0000000d,0x00000049,0x00000048,
++    0x00000048,0x00000000,0x00000001,0x000500b8,0x0000004a,0x0000004b,0x00000044,0x00000049,
++    0x0004009a,0x00000031,0x0000004c,0x0000004b,0x000200f9,0x00000043,0x000200f8,0x00000043,
++    0x000700f5,0x00000031,0x0000004d,0x00000040,0x00000012,0x0000004c,0x00000042,0x000400a8,
++    0x00000031,0x0000004e,0x0000004d,0x000300f7,0x00000050,0x00000000,0x000400fa,0x0000004e,
++    0x0000004f,0x00000050,0x000200f8,0x0000004f,0x0004003d,0x0000000d,0x00000051,0x00000010,
++    0x00050041,0x00000046,0x00000052,0x00000038,0x00000045,0x0004003d,0x00000032,0x00000053,
++    0x00000052,0x0007004f,0x0000000d,0x00000054,0x00000053,0x00000053,0x00000002,0x00000003,
++    0x000500be,0x0000004a,0x00000055,0x00000051,0x00000054,0x0004009a,0x00000031,0x00000056,
++    0x00000055,0x000200f9,0x00000050,0x000200f8,0x00000050,0x000700f5,0x00000031,0x00000057,
++    0x0000004d,0x00000043,0x00000056,0x0000004f,0x000300f7,0x00000059,0x00000000,0x000400fa,
++    0x00000057,0x00000058,0x00000059,0x000200f8,0x00000058,0x000200fe,0x00000019,0x000200f8,
++    0x00000059,0x00060041,0x0000003c,0x0000005e,0x00000038,0x0000003a,0x0000005d,0x0004003d,
++    0x00000006,0x0000005f,0x0000005e,0x0004006e,0x00000039,0x00000060,0x0000005f,0x0003003e,
++    0x0000005c,0x00000060,0x0003003e,0x00000061,0x0000003a,0x000200f9,0x00000062,0x000200f8,
++    0x00000062,0x000400f6,0x00000064,0x00000065,0x00000000,0x000200f9,0x00000066,0x000200f8,
++    0x00000066,0x0004003d,0x00000039,0x00000067,0x00000061,0x000500b1,0x00000031,0x00000069,
++    0x00000067,0x00000068,0x000400fa,0x00000069,0x00000063,0x00000064,0x000200f8,0x00000063,
++    0x0004003d,0x00000039,0x0000006a,0x00000061,0x0004003d,0x00000039,0x0000006b,0x0000005c,
++    0x000500b1,0x00000031,0x0000006c,0x0000006a,0x0000006b,0x000300f7,0x0000006e,0x00000000,
++    0x000400fa,0x0000006c,0x0000006d,0x0000006e,0x000200f8,0x0000006d,0x0004003d,0x0000000d,
++    0x0000006f,0x00000010,0x0004003d,0x00000039,0x00000071,0x00000061,0x00060041,0x00000046,
++    0x00000072,0x00000038,0x00000070,0x00000071,0x0004003d,0x00000032,0x00000073,0x00000072,
++    0x0007004f,0x0000000d,0x00000074,0x00000073,0x00000073,0x00000000,0x00000001,0x000500be,
++    0x0000004a,0x00000075,0x0000006f,0x00000074,0x0004009b,0x00000031,0x00000076,0x00000075,
++    0x000200f9,0x0000006e,0x000200f8,0x0000006e,0x000700f5,0x00000031,0x00000077,0x0000006c,
++    0x00000063,0x00000076,0x0000006d,0x000300f7,0x00000079,0x00000000,0x000400fa,0x00000077,
++    0x00000078,0x00000079,0x000200f8,0x00000078,0x0004003d,0x0000000d,0x0000007a,0x00000010,
++    0x0004003d,0x00000039,0x0000007b,0x00000061,0x00060041,0x00000046,0x0000007c,0x00000038,
++    0x00000070,0x0000007b,0x0004003d,0x00000032,0x0000007d,0x0000007c,0x0007004f,0x0000000d,
++    0x0000007e,0x0000007d,0x0000007d,0x00000002,0x00000003,0x000500b8,0x0000004a,0x0000007f,
++    0x0000007a,0x0000007e,0x0004009b,0x00000031,0x00000080,0x0000007f,0x000200f9,0x00000079,
++    0x000200f8,0x00000079,0x000700f5,0x00000031,0x00000081,0x00000077,0x0000006e,0x00000080,
++    0x00000078,0x000300f7,0x00000083,0x00000000,0x000400fa,0x00000081,0x00000082,0x00000083,
++    0x000200f8,0x00000082,0x000200fe,0x00000019,0x000200f8,0x00000083,0x000200f9,0x00000065,
++    0x000200f8,0x00000065,0x0004003d,0x00000039,0x00000085,0x00000061,0x00050080,0x00000039,
++    0x00000086,0x00000085,0x00000045,0x0003003e,0x00000061,0x00000086,0x000200f9,0x00000062,
++    0x000200f8,0x00000064,0x0004003d,0x0000000d,0x00000088,0x00000010,0x00050041,0x00000046,
++    0x00000089,0x00000038,0x00000045,0x0004003d,0x00000032,0x0000008a,0x00000089,0x0007004f,
++    0x0000000d,0x0000008b,0x0000008a,0x0000008a,0x00000000,0x00000001,0x00050083,0x0000000d,
++    0x0000008c,0x00000088,0x0000008b,0x00050041,0x00000046,0x0000008d,0x00000038,0x00000045,
++    0x0004003d,0x00000032,0x0000008e,0x0000008d,0x0007004f,0x0000000d,0x0000008f,0x0000008e,
++    0x0000008e,0x00000002,0x00000003,0x00050041,0x00000046,0x00000090,0x00000038,0x00000045,
++    0x0004003d,0x00000032,0x00000091,0x00000090,0x0007004f,0x0000000d,0x00000092,0x00000091,
++    0x00000091,0x00000000,0x00000001,0x00050083,0x0000000d,0x00000093,0x0000008f,0x00000092,
++    0x00050088,0x0000000d,0x00000094,0x0000008c,0x00000093,0x00050041,0x00000046,0x00000096,
++    0x00000038,0x00000095,0x0004003d,0x00000032,0x00000097,0x00000096,0x0007004f,0x0000000d,
++    0x00000098,0x00000097,0x00000097,0x00000000,0x00000001,0x00050085,0x0000000d,0x00000099,
++    0x00000094,0x00000098,0x0003003e,0x00000087,0x00000099,0x0004003d,0x0000009b,0x0000009e,
++    0x0000009d,0x0004003d,0x0000000d,0x0000009f,0x00000087,0x00050057,0x00000032,0x000000a0,
++    0x0000009e,0x0000009f,0x00050051,0x00000006,0x000000a2,0x000000a0,0x00000000,0x0007000c,
++    0x00000006,0x000000a3,0x00000001,0x00000028,0x000000a2,0x00000019,0x000200fe,0x000000a3,
++    0x00010038
+ };
+-- 
+2.56.0.windows.3
+

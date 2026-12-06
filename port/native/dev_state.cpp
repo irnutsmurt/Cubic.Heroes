@@ -101,6 +101,8 @@
 #include "ps3emu/guest_pause.h"   /* M10.2: the game held by its host */
 #include "../program_addrs.h"   /* PA_RT(): v1.00's addresses of the game, for the program this build is of */
 extern "C" void rsx_vulkan_cache_save(void);   // libs/video/rsx_vulkan_backend.h
+// beta.7: automatic Windows HDR put back (ps3recomp 0189); weak: a runtime without it
+extern "C" void rsx_vulkan_backend_hdr_release(const char* because) __attribute__((weak));
 
 extern "C" void spurs_snap_write_file(const char* path);
 extern "C" void rsx_frame_trace_arm(void);   // cellGcmSys.c (ps3recomp 0110): RSX_FRAME_TRACE=arm:..
@@ -472,6 +474,8 @@ void player_log_loop()
 // (up to 64; the player's own object left out); every 4 ms each one's
 // position, when it changed, is appended to actors.bin: records of (u64 ns
 // on the trace's clock, u32 ea, u32 vtable, f32 x, y, z), little-endian.
+// With DOTHEROES_DEV_ACTOR_BIRTHS=1 also a record (vtable | 0x80000000) when
+// an object first appears in the list: creations counted (fps_boss_attacks.py).
 // Flushed every half second.
 constexpr int kMaxActors = 160;
 
@@ -489,14 +493,35 @@ void actor_log_loop()
     const char* e = getenv("DOTHEROES_DEV_ACTOR_LOG");
     const int ms = e ? atoi(e) : 1;
     const unsigned every = ms > 1 ? (unsigned)(ms / 4 > 0 ? ms / 4 : 1) : 250u;
+    const char* bs = getenv("DOTHEROES_DEV_ACTOR_BIRTHS");
+    const bool births = bs && *bs == '1';
     const char* hs = getenv("DOTHEROES_DEV_ACTOR_SCAN");
     const bool heap_scan = hs && atoi(hs) == 1;
     for (unsigned tick = 0;; tick++) {
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
         const uint32_t p = g_player.load();
         if (!p || rd32(p) != kPlayerVtable) continue;
-        if (tick % every == 0)   // rescan
+        if (tick % every == 0) {   // rescan
+            static Near prev[kMaxActors];
+            const int pn = n;
+            if (births)
+                for (int i = 0; i < pn; i++) prev[i] = actors[i];
             n = heap_scan ? scan_near(p, 40.0f, actors, kMaxActors, 0x01000000u) : list_near(p, 40.0f, actors, kMaxActors);
+            // DOTHEROES_DEV_ACTOR_BIRTHS=1: an object not in the last list gets a record at once, its vtable's top bit
+            // set -- a stationary object (a boss's attack helper at the world's origin) is otherwise never written,
+            // so creations can only be counted this way (beta.7's timing audit, docs/BETA7_TIMING.md section 9)
+            if (births) {
+                const uint64_t t0 = ps3_ft_now() - g_ps3_ft.base;
+                for (int i = 0; i < n; i++) {
+                    bool seen = false;
+                    for (int j = 0; j < pn && !seen; j++) seen = prev[j].ea == actors[i].ea && prev[j].vt == actors[i].vt;
+                    if (seen) continue;
+                    const uint32_t mark = actors[i].vt | 0x80000000u;
+                    fwrite(&t0, 8, 1, f); fwrite(&actors[i].ea, 4, 1, f); fwrite(&mark, 4, 1, f);
+                    fwrite(&actors[i].x, 4, 1, f); fwrite(&actors[i].y, 4, 1, f); fwrite(&actors[i].z, 4, 1, f);
+                }
+            }
+        }
         const uint64_t t = ps3_ft_now() - g_ps3_ft.base;
         for (int i = 0; i < n; i++) {
             Near& a = actors[i];
@@ -699,6 +724,9 @@ extern "C" void dotheroes_end(int code)
     static std::atomic<int> once{0};
     if (once.exchange(1))
         for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+    // beta.7: what the game switched of Windows' HDR put back first (exit()'s handlers do not run here); its
+    // watchdog does it after a crash
+    if (rsx_vulkan_backend_hdr_release) rsx_vulkan_backend_hdr_release("the game ended");
     if (__atomic_load_n(&g_ps3_osd_log.on, __ATOMIC_ACQUIRE) == 1) ps3_osd_log_write();
     if (__atomic_load_n(&g_ps3_ft.on, __ATOMIC_ACQUIRE) == 2) ps3_ft_dump();
     rsx_vulkan_cache_save();   // the shader cache's pipelines (a no-op without one)

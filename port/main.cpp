@@ -176,6 +176,11 @@ void     cellGcm_set_flip_immediate(int on);   /* benchmarks: a flip completes o
  * readback per present; PS3RECOMP_VK_WINDOW=1 shows it in a window,
  * PS3RECOMP_VK_DUMP=<file> writes each presented frame (rsx_vulkan_backend.h). */
 extern "C" int  rsx_vulkan_backend_init(uint32_t w, uint32_t h, const char* title);
+/* beta.7 HDR (H1): the window's output (rsx_vulkan_backend.h); weak: a runtime without it stays SDR */
+extern "C" void rsx_vulkan_backend_request_hdr(int mode, float paper_nits, float peak_nits, float min_nits)
+    __attribute__((weak));
+/* beta.7: automatic Windows HDR's watchdog (ps3recomp 0189, rsx_hdr_switch_win.c); weak: a runtime without it */
+extern "C" int rsx_vulkan_backend_hdr_watch(int argc, char** argv) __attribute__((weak));
 extern "C" void rsx_vulkan_backend_present(void);
 extern "C" void rsx_vulkan_backend_present_begin(void);
 extern "C" void rsx_vulkan_backend_present_finish(void);
@@ -1186,6 +1191,12 @@ static const char* installed_defaults(void)
         std::error_code ec;
         std::filesystem::create_directories(root + "/logs/crash", ec);
         set_default_env("DIAG_CRASH_DIR", root + "/logs/crash");
+#ifdef _WIN32
+        /* beta.7: automatic Windows HDR (ps3recomp 0189) -- the record of the displays the game has switched on, which
+         * its watchdog puts back after a crash, and the watchdog's log. Without the record nothing is switched. */
+        set_default_env("PS3RECOMP_VK_HDR_RECORD", root + "/config/hdr-switch.txt");
+        set_default_env("PS3RECOMP_VK_HDR_WATCH_LOG", root + "/logs/hdr-watch.log");
+#endif
     }
     // Translated shaders and built pipelines, kept between sessions ("off": none). With build slots, a folder per
     // translator and glslang (the build's DOTHEROES_SHADER_CACHE_ID): a build never removes another's files.
@@ -1547,6 +1558,16 @@ static void apply_pc_settings(void)
     const bool vsync_off = v && *v == '0';
     if (vsync_off) set_default_env("PS3RECOMP_VK_PRESENT_MODE", "immediate");
     if (const char* d = getenv("DOTHEROES_DISPLAY_MODE")) set_default_env("PS3RECOMP_VK_DISPLAY_MODE", d);
+    /* beta.7 HDR (H1): DOTHEROES_HDR=on -- HDR10 (else scRGB) output where Windows' HDR is on for the window's display,
+     * SDR elsewhere and whenever it is off; DOTHEROES_HDR_BRIGHTNESS: the paper white, "auto" (Windows' SDR content
+     * brightness) or nits. The runtime asks the system and follows it while the game runs (docs/BETA7_HDR.md). On
+     * Windows it also switches Windows' HDR on for an HDR display whose HDR is off, and puts it back (section 4). */
+    if (rsx_vulkan_backend_request_hdr) {
+        const char* h = getenv("DOTHEROES_HDR");
+        const char* b = getenv("DOTHEROES_HDR_BRIGHTNESS");
+        rsx_vulkan_backend_request_hdr(h && !strcmp(h, "on") ? 1 : 0, b && *b && strcmp(b, "auto") ? (float)atof(b) : 0.0f,
+                                       0.0f, 0.0f);
+    }
     if (const char* o = getenv("DOTHEROES_PERF_OVERLAY"))
         set_default_env("PS3_OSD_FPS", !strcmp(o, "graph") ? "2" : !strcmp(o, "fps") ? "1" : "0");
     /* the prompt style the launcher and the in-game menu share (LAUNCHER_PROMPTS): the game's own prompts
@@ -1603,6 +1624,11 @@ static void apply_pc_settings(void)
 
 int main(int argc, char** argv)
 {
+    /* beta.7: automatic Windows HDR's watchdog -- started by the game itself (`--hdr-watch-start`, which starts
+     * `--hdr-watch` and ends): it waits for the game's process to end and puts back what the game switched of
+     * Windows' HDR (ps3recomp 0189). Nothing of the game is loaded. */
+    if (argc >= 2 && (!strcmp(argv[1], "--hdr-watch") || !strcmp(argv[1], "--hdr-watch-start")))
+        return rsx_vulkan_backend_hdr_watch ? rsx_vulkan_backend_hdr_watch(argc, argv) : 2;
     /* `dotheroes --memtest`: the guest loads' assumptions, tested on a guest
      * space of its own, then exit (native/memtest.cpp). */
     if (argc >= 2 && strcmp(argv[1], "--memtest") == 0) {

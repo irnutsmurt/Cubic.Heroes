@@ -452,6 +452,270 @@
     }
    },
    "accepted_from": "bt8"
+  },
+  "flame_entrance": {
+   "about": "the Flame Temple's entrance (D_5_1_1), its fire pillar (issue #20: the flame's linear DXT5 image, read below its first level from the wrong bytes, made a blinding glare)",
+   "drive": "tests/scenarios/rpcs3ref_flame_entrance.drive",
+   "save": "a save in the Flame Temple's first floor, made by the game's own SAVE after a developer warp (packed with the scene); CONTINUE puts the hero at the entrance",
+   "camera": [
+    115.2,
+    -161.6
+   ],
+   "area": 51,
+   "secs": 150,
+   "notes": "The fire animates: its region, the bright pass, the bloom and the glare are compared as statistics against RPCS3's (bounds); the floor beside it, which does not move, pixel by pixel. RPCS3 (v1.00, scale 100) was read about 15 s after CONTINUE. The fire's sparks peak at different moments: the bright pass, bloom and glare are bounded by the share of their pixels above 1 and a ceiling well under the defect's (issue #20 at beta.6: 2.0%, 9.3%, 11.4% above 1, maxima 2.5, 33, 37; correct runs 0.0-0.2%, maxima 0.3-7.7).",
+   "targets": [
+    {
+     "name": "fire",
+     "offset": "01AE0000",
+     "w": 1280,
+     "h": 720,
+     "kind": "f16stats",
+     "pitch": 10240,
+     "rpcs3_file": "scene.bin",
+     "region": [
+      480,
+      0,
+      800,
+      300
+     ]
+    },
+    {
+     "name": "floor",
+     "offset": "01AE0000",
+     "w": 1280,
+     "h": 720,
+     "kind": "f16",
+     "pitch": 10240,
+     "rpcs3_file": "scene.bin",
+     "region": [
+      40,
+      420,
+      420,
+      600
+     ]
+    },
+    {
+     "name": "bright",
+     "offset": "02DD0000",
+     "w": 640,
+     "h": 360,
+     "kind": "f16stats",
+     "pitch": 5120,
+     "rpcs3_file": "bright.bin"
+    },
+    {
+     "name": "bloom",
+     "offset": "04BD0000",
+     "w": 640,
+     "h": 360,
+     "kind": "f16stats",
+     "pitch": 5120,
+     "rpcs3_file": "bloom.bin"
+    },
+    {
+     "name": "glare",
+     "offset": "02A10000",
+     "w": 640,
+     "h": 360,
+     "kind": "f16stats",
+     "pitch": 5120,
+     "rpcs3_file": "glare.bin"
+    }
+   ],
+   "bounds": {
+    "fire": {
+     "mean_ratio": [
+      0.6,
+      1.6
+     ],
+     "max_ratio": [
+      0.4,
+      2.0
+     ]
+    },
+    "bright": {
+     "over1_pct_max": 0.5
+    },
+    "bloom": {
+     "over1_pct_max": 2.0,
+     "max_abs": 16.0
+    },
+    "glare": {
+     "over1_pct_max": 2.0,
+     "max_abs": 16.0
+    }
+   },
+   "accepted": {
+    "fire": {
+     "mean": [
+      0.85887,
+      0.76791
+     ],
+     "max": [
+      9.5234,
+      11.5625
+     ],
+     "over1_pct": [
+      36.723,
+      33.7
+     ],
+     "over4_pct": [
+      20.897,
+      19.126
+     ]
+    },
+    "floor": {
+     "mean": [
+      2e-05,
+      0.0,
+      0.0
+     ],
+     "far_pct": 0.06,
+     "neg_ours": 0
+    },
+    "bright": {
+     "mean": [
+      0.00034,
+      3e-05
+     ],
+     "max": [
+      1.2852,
+      0.9165
+     ],
+     "over1_pct": [
+      0.008,
+      0.0
+     ],
+     "over4_pct": [
+      0.0,
+      0.0
+     ]
+    },
+    "bloom": {
+     "mean": [
+      0.00809,
+      0.00055
+     ],
+     "max": [
+      7.1562,
+      1.0273
+     ],
+     "over1_pct": [
+      0.209,
+      0.0
+     ],
+     "over4_pct": [
+      0.024,
+      0.0
+     ]
+    },
+    "glare": {
+     "mean": [
+      0.01069,
+      0.00075
+     ],
+     "max": [
+      7.6953,
+      1.1465
+     ],
+     "over1_pct": [
+      0.266,
+      0.001
+     ],
+     "over4_pct": [
+      0.03,
+      0.0
+     ]
+    }
+   },
+   "accepted_from": "beta7-issue20 96f65e4 (development build, v1.00)"
+  },
+  "aqua_pool": {
+   "about": "the Aqua Temple's entrance pool (D_4_1_1), its water (issue #20: the blend colour never recorded, the water blended with a constant of 0 and drew nothing)",
+   "drive": "tests/scenarios/rpcs3ref_aqua_pool.drive",
+   "save": "a save in the Aqua Temple's first floor, made by the game's own SAVE after a developer warp (packed with the scene); CONTINUE puts the hero at the entrance",
+   "camera": [
+    140.8,
+    -161.6
+   ],
+   "area": 47,
+   "secs": 150,
+   "notes": "The water animates: the pool's open water is compared as statistics against RPCS3's (bounds: a constant of 0 gives 0.68 of RPCS3's mean, 1.0 gives 1.23, the game's 0.5 1.05); the wall above it, still, pixel by pixel. RPCS3 (v1.00, scale 100) was read about 15 s after CONTINUE.",
+   "targets": [
+    {
+     "name": "pool",
+     "offset": "01AE0000",
+     "w": 1280,
+     "h": 720,
+     "kind": "f16stats",
+     "pitch": 10240,
+     "rpcs3_file": "scene.bin",
+     "region": [
+      420,
+      330,
+      860,
+      430
+     ]
+    },
+    {
+     "name": "wall",
+     "offset": "01AE0000",
+     "w": 1280,
+     "h": 720,
+     "kind": "f16",
+     "pitch": 10240,
+     "rpcs3_file": "scene.bin",
+     "region": [
+      150,
+      60,
+      450,
+      200
+     ]
+    }
+   ],
+   "bounds": {
+    "pool": {
+     "mean_ratio": [
+      0.85,
+      1.15
+     ],
+     "max_ratio": [
+      0.7,
+      1.4
+     ]
+    }
+   },
+   "accepted": {
+    "pool": {
+     "mean": [
+      0.1089,
+      0.10937
+     ],
+     "max": [
+      0.416,
+      0.4292
+     ],
+     "over1_pct": [
+      0.0,
+      0.0
+     ],
+     "over4_pct": [
+      0.0,
+      0.0
+     ]
+    },
+    "wall": {
+     "mean": [
+      0.00167,
+      0.0008,
+      0.00019
+     ],
+     "far_pct": 1.15,
+     "neg_ours": 0
+    }
+   },
+   "accepted_from": "beta7-issue20 96f65e4 (development build, v1.00)"
   }
  }
 }

@@ -76,6 +76,7 @@
 #include <unordered_map>
 #include <vector>
 #include <unordered_set>
+#include <regex>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -121,7 +122,7 @@ void r7_unmodelled(const Raster& ra, uint32_t prim);
     X(vkResetCommandBuffer) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdBeginRenderPass) \
     X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdSetViewport) X(vkCmdSetScissor) \
     X(vkCmdSetStencilReference) X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants) X(vkCmdBindDescriptorSets) \
-    X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdPipelineBarrier) \
+    X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdDraw) X(vkCmdPipelineBarrier) \
     X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdCopyBuffer) \
     X(vkCmdClearAttachments) X(vkCmdWriteTimestamp) X(vkCmdResetQueryPool) X(vkCreateQueryPool) \
     X(vkGetQueryPoolResults) X(vkCreateFence) X(vkGetFenceStatus) X(vkResetFences) X(vkWaitForFences) \
@@ -314,6 +315,8 @@ struct Img {
     VkFramebuffer fb = VK_NULL_HANDLE;
     std::unordered_map<uint64_t, VkImageView> views;   // (remap, format byte) -> a view with that crossbar
     uint32_t written = 0;                              // records have written it (or a handoff filled it)
+    bool depth_only = false;                           // beta.7 G6: a depth target drawn with no colour (a shadow map)
+    uint32_t wgen = 0;                                 // beta.7 G0: bumped by every write (an area copy's freshness)
     // R7's target watch (DOTHEROES_R7_TARGET_WATCH=1, development): the
     // guest range of a local-memory target and the write-watch poll after
     // its last native write -- a CPU write there since means the guest's
@@ -458,6 +461,7 @@ void barrier_all(VkCommandBuffer cb)
 enum Use { kAttach, kSampled, kCopySrc, kCopyDst, kDepthAttach };
 void access(VkCommandBuffer cb, Img* o, Use use)
 {
+    if (use == kAttach || use == kCopyDst || use == kDepthAttach) o->wgen++;   // beta.7 G0
     if (s_full) {
         if (o->layout != VK_IMAGE_LAYOUT_GENERAL) {
             VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
@@ -543,7 +547,8 @@ const VkDeviceSize kReadbackPoolBytes = 256ull << 20; // free native readback bu
 // What a stretch of a batch's GPU time went to: the time from one timestamp
 // to the next goes to the operation recorded between them (its barriers
 // included).
-enum Sect : uint8_t { kSectDraw = 0, kSectCopy = 1, kSectReadback = 2, kSectOther = 3 };
+// kSectAo: beta.7 G6b; kSectHdr: beta.7 HDR H2
+enum Sect : uint8_t { kSectDraw = 0, kSectCopy = 1, kSectReadback = 2, kSectOther = 3, kSectAo = 4, kSectHdr = 5 };
 const uint32_t kQueries = 2048;
 
 struct Batch {
@@ -600,6 +605,8 @@ void mark(Batch& b, Sect s)
     b.sect.push_back(s);
 }
 
+int pt_on();                                                    // beta.7 G0 (below)
+void pt_account(uint32_t frame, uint8_t sect, uint64_t d);
 uint64_t s_occ_val[1u << 16];   // R6: occlusion results by global number (mod 2^16), read at completion
 bool s_occ_open = false;        // R6: a query begun for the draw being recorded
 void retire(Batch& b)
@@ -632,7 +639,9 @@ void retire(Batch& b)
             st.gpu_ns += (uint64_t)((double)(ts[b.nq - 1] - ts[0]) * s_ts_period);
             for (uint32_t i = 1; i < b.nq; i++) {
                 const uint64_t d = (uint64_t)((double)(ts[i] - ts[i - 1]) * s_ts_period);
-                switch (b.sect[i - 1]) {
+                const uint8_t sk = (uint8_t)b.sect[i - 1];
+                if (pt_on()) pt_account(b.frame, sk, d);   // beta.7 G0: a PPFX pass's own section is 16 + its place
+                switch (sk >= 16 ? kSectDraw : b.sect[i - 1]) {
                 case kSectDraw: st.gpu_draw_ns += d; break;
                 case kSectCopy: st.gpu_copy_ns += d; break;
                 case kSectReadback: st.gpu_readback_ns += d; break;
@@ -876,13 +885,50 @@ static int aniso_on()
     return on;
 }
 
+// beta.7 G5: Settings > Graphics > Texture filtering (DOTHEROES_TEXTURE_FILTERING: game, 2, 4, 8 or 16; live) -- the
+// player's anisotropy ratio, a floor under the game's own, for the scene's 3D draws' textures that are filtered
+// linearly both ways and mipmapped (asp_draw decides: never the HUD's 2D draws, a render target or a nearest filter).
+// Clamped to the device's maxSamplerAnisotropy; nothing without samplerAnisotropy. Samplers are made on demand and
+// bound through the descriptor sets, so a change is live and makes no pipeline.
+std::atomic<int> s_texfilt{ -1 };
+int texfilt_now()
+{
+    int v = s_texfilt.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = getenv("DOTHEROES_TEXTURE_FILTERING");
+        const int n = e ? atoi(e) : 0;
+        v = n >= 16 ? 16 : n >= 8 ? 8 : n >= 4 ? 4 : n >= 2 ? 2 : 1;
+        s_texfilt.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+uint32_t aniso_max()
+{
+    static uint32_t m = 0;
+    if (!m) {
+        m = 1;
+        if (rsx_vk_aniso_ok()) {
+            VkPhysicalDeviceProperties p;
+            F.GetPhysicalDeviceProperties(D.phys, &p);
+            m = p.limits.maxSamplerAnisotropy >= 16.0f ? 16u :
+                p.limits.maxSamplerAnisotropy >= 1.0f ? (uint32_t)p.limits.maxSamplerAnisotropy : 1u;
+        }
+        fprintf(stderr, "[ppfx] texture filtering: up to %ux on this device%s\n", m,
+                rsx_vk_aniso_ok() ? "" : " (no samplerAnisotropy: the setting has no effect)");
+    }
+    return m;
+}
+
 // A sampler from cellGcmSetTextureFilter's filters and cellGcmSetTextureControl's
 // levels of detail and cellGcmSetTextureAddress's wrap modes (the engine's
-// eng_decode_sampler and the backend's vk_eng_sampler).
-VkSampler sampler(const Sampler& s)
+// eng_decode_sampler and the backend's vk_eng_sampler). floor: beta.7 G5's ratio
+// for the units asp_draw found eligible (1 otherwise).
+VkSampler sampler(const Sampler& s, uint32_t floor = 1)
 {
     static const uint8_t kAniso[8] = { 1, 2, 4, 6, 8, 10, 12, 16 };
-    const uint32_t aniso = aniso_on() && (s.min_filter == 2 || s.min_filter == 4 || s.min_filter == 6) ? kAniso[s.max_aniso & 7] : 1;
+    uint32_t aniso = aniso_on() && (s.min_filter == 2 || s.min_filter == 4 || s.min_filter == 6) ? kAniso[s.max_aniso & 7] : 1;
+    if (floor > aniso) aniso = floor;
+    if (aniso > 1 && aniso > aniso_max()) aniso = aniso_max();
     const uint32_t minf = s.min_filter, magf = s.mag_filter;
     const int min_linear = minf == 2 || minf == 4 || minf == 6, mag_linear = magf == 2;
     const int mip_present = minf >= 3, mip_linear = minf == 5 || minf == 6;
@@ -1096,6 +1142,12 @@ uint64_t akey(uint32_t loc, uint32_t off) { return (uint64_t)loc << 32 | off; }
 // rectangles, the depth bias's slope, occlusion counts and WPOS are scaled here, and whatever goes back into guest
 // memory (transfers, the snapshot's reads) is made at the game's size. A change takes effect between two frames
 // (rescale_targets): every scaled target made again, its picture carried over.
+// beta.7 (issue #19): a reduced copy's draw that samples a scaled target reads an area-filtered copy of it at the
+// game's size instead (area_copy, by the PPFX draw): the game's reductions take their taps at its own texel
+// offsets, which on a scaled frame read only some of its pixels (at 3x, 1 in 9) -- the rest skipped, so fine
+// regular detail (the voxel grid, grass) folded into wide stripes in the blur and the bloom. Every pixel is
+// averaged instead, as the game's own 2x2 reduction does at its size. At scale 1 nothing changes.
+// DOTHEROES_PPFX_AREA_COPY=0 turns it off (comparisons).
 float s_scale = 1.0f;                                   // the scale targets are made at now
 uint32_t s_frame_gw = 1280, s_frame_gh = 720;           // the game's frame (its flips' size)
 int s_chain_scaled = -1;                                // DOTHEROES_RES_SCALE_CHAIN=1: the reduced copies scaled too
@@ -1118,6 +1170,32 @@ bool scalable(uint32_t loc, uint32_t w, uint32_t h)
     return true;
 }
 float target_scale(uint32_t loc, uint32_t w, uint32_t h) { return s_scale != 1.0f && scalable(loc, w, h) ? s_scale : 1.0f; }
+
+// beta.7 G6a: the shadow maps' detail -- Settings > Graphics > Shadow detail (DOTHEROES_SHADOW_DETAIL: standard, the
+// default and the original, or high), live in the in-game menu. High draws the depth-only square targets (the game's
+// shadow maps) at max(the rendering resolution's scale, 2) of the game's size; standard leaves them to the rendering
+// resolution, as before. A change takes effect at each map's next use: depth_image retires a target of another scale
+// (destroyed once no batch in flight uses it) and makes it again, its clear included (the clear takes the same rule).
+std::atomic<int> s_shadow_detail{ -1 };   // 0 standard, 1 high
+std::atomic<uint64_t> s_shadow_switches{ 0 };
+float shadow_factor()
+{
+    int v = s_shadow_detail.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = getenv("DOTHEROES_SHADOW_DETAIL");
+        v = e && !strcmp(e, "high") ? 1 : 0;
+        s_shadow_detail.store(v, std::memory_order_relaxed);
+        if (v) fprintf(stderr, "[ppfx] shadow detail: high (the shadow maps at twice the game's size)\n");
+    }
+    return v ? 2.0f : 1.0f;
+}
+float shadow_scale(uint32_t loc, uint32_t w, uint32_t h)
+{
+    const float base = target_scale(loc, w, h), f = shadow_factor();
+    return f > base && loc == 0 && w == h && w >= 256 ? f : base;
+}
+std::mutex s_shadow_lock;
+std::set<std::string> s_shadow_sizes;   // the depth-only targets made: "WxH (game gw x gh)"
 
 // A rectangle in the guest's pixels, in an image's own (scaled; clipped to nw x nh)
 void scale_rect(float s, const uint32_t in[4], uint32_t nw, uint32_t nh, uint32_t out[4])
@@ -1326,7 +1404,13 @@ uint64_t key_ppfx(const uint8_t* vp, uint32_t vpn, const uint8_t* fp, uint32_t f
     k = rsx_fp_structural_hash(fp, fpn, k);
     const uint32_t ints[] = { t.fp_ctrl & 0x4Eu, t.srgb, t.cube, t.vol, t.shadow_mask, t.unnorm_mask, t.gamma_units,
                               t.expand_units, t.layout_mask, s.stride, s.rt, s.color_mask, s.front_face, s.zminmax };
-    return key_arrays(t, fnv(ints, sizeof ints, k));
+    k = fnv(ints, sizeof ints, k);
+    if (s.blend) {   // the depth of field's composite blended by its strength (below 100%): its own pipeline; every
+                     // other PPFX pipeline (no blending) keeps its key and its prepared pipeline
+        const uint32_t bl[] = { s.blend, s.blend_sf_rgb, s.blend_df_rgb, s.blend_sf_a, s.blend_df_a, s.blend_eq_rgb, s.blend_eq_a };
+        k = fnv(bl, sizeof bl, k);
+    }
+    return key_arrays(t, k);
 }
 
 // asp's: the programs' identities (Blob::hash and size; the structural hash, seed 0xF5), the translation, the
@@ -1502,7 +1586,9 @@ static VkBool32 depth_clamp(uint32_t zminmax)
 // The pipeline for this record: its programs as the engine makes them, with
 // the record's texture, sampler and surface parameters, and its render state.
 // 0 when it cannot be made.
-const Pipe* pipeline(const Rec* r, const rsx_vertex_layout_plan& layout, VkFormat rt, rsx_fp_constant_block* consts)
+const Pipe* hl_pipeline(uint64_t k, const PipeState& s, const ProgParams& pp, const rsx_fp_constant_block& consts);
+const Pipe* pipeline(const Rec* r, const rsx_vertex_layout_plan& layout, VkFormat rt, rsx_fp_constant_block* consts,
+                     bool dof_fold = false, bool hl = false)
 {
     const State& st = r->st;
     const uint8_t* vp = r->vp->bytes.data();
@@ -1554,9 +1640,21 @@ const Pipe* pipeline(const Rec* r, const rsx_vertex_layout_plan& layout, VkForma
     PipeState s = {};   // M9.2: what make_pipeline builds it from (kept, with the programs, for preparation)
     s.kind = kPipePpfx; s.rt = (uint32_t)rt; s.stride = layout.stride; s.count = layout.count;
     s.color_mask = ra.color_mask; s.front_face = ra.front_face; s.zminmax = ra.zminmax;
+    if (dof_fold) {   // the depth of field's composite drawn over the sharp frame it samples, by its strength
+        s.blend = 1;
+        s.blend_sf_rgb = s.blend_sf_a = 0x8003;   // CONSTANT_ALPHA: the composite's share (the strength)
+        s.blend_df_rgb = s.blend_df_a = 0x8004;   // ONE_MINUS_CONSTANT_ALPHA: the sharp frame's
+        s.blend_eq_rgb = s.blend_eq_a = 0x8006;   // ADD
+    }
     const Tr tr = { fp_ctrl, srgb, cube, vol, shadow_mask, unnorm_mask, gamma_units, expand_units, layout.mask, 0u, 0u,
                     gamma, expand, (const uint32_t (*)[3])unnorm, shadow };
-    const uint64_t k = key_ppfx(vp, vp_bytes, fp, fp_size, s, tr);
+    const uint64_t k = key_ppfx(vp, vp_bytes, fp, fp_size, s, tr) ^ (hl ? 0x4844523248494C31ull : 0ull);
+    if (hl) {   // beta.7 HDR H2: the composite's program stopped at its tone curve (hl_transform), ours alone
+        const ProgParams hp = { vp, vp_bytes, fp, fp_size, fp_ctrl, cube, vol, vtex, layout.mask, bb, ucp, srgb,
+                                0u, 0u, unnorm_mask, shadow_mask, gamma_units, expand_units,
+                                { wpos[0], wpos[1] }, 0, shadow, gamma, expand, (const uint32_t (*)[3])unnorm };
+        return hl_pipeline(k, s, hp, *consts);
+    }
     auto it = s_pipes.find(k);
     if (it != s_pipes.end()) {
         if (it->second.dyn) gpl_swap(k, it->second);   // M9.2g: the whole pipeline, once made, replaces the linked one
@@ -1567,6 +1665,17 @@ const Pipe* pipeline(const Rec* r, const rsx_vertex_layout_plan& layout, VkForma
     ProgParams pp = { vp, vp_bytes, fp, fp_size, fp_ctrl, cube, vol, vtex, layout.mask, bb, ucp, srgb,
                       0u, 0u, unnorm_mask, shadow_mask, gamma_units, expand_units,
                       { wpos[0], wpos[1] }, 0, shadow, gamma, expand, (const uint32_t (*)[3])unnorm };
+    // beta.7 G2 (development): DOTHEROES_PPFX_HLSL_DUMP=<dir> writes each PPFX program's translated text at its first
+    // use, named by the hash the pass map prints (ppfx_fp_<hash>.hlsl) -- the game's own program: never kept in git
+    if (const char* hd = getenv("DOTHEROES_PPFX_HLSL_DUMP")) {
+        std::string v2, p2;
+        uint32_t n2 = 0;
+        if (*hd && r->fp && programs_text(pp, v2, p2, &n2)) {
+            char path[600];
+            snprintf(path, sizeof path, "%s/ppfx_fp_%016llX.hlsl", hd, (unsigned long long)r->fp->hash);
+            if (FILE* f = fopen(path, "wb")) { fwrite(p2.data(), 1, p2.size(), f); fclose(f); }
+        }
+    }
     if (gpl_mode() != 2 && warm_take(k, &P)) {   // M9.2d: made by the warm-up before the draw; recorded as play met it
         s.nconst = P.nconst;
         recipe_record(k, s, pp);
@@ -1620,6 +1729,38 @@ VkBlendFactor gcm_blend_factor(uint32_t f)
     default: return VK_BLEND_FACTOR_ONE;
     }
 }
+// beta.7 (issue #20): a draw's blend constants, from the blend colour words its state holds (Raster::blend_color),
+// read as the RSX reads them for the draw's target: on a 16-bit float target (CELL_GCM_SURFACE_F_W16Z16Y16X16) two half
+// floats a word -- red, green from the first, blue, alpha from the second, each the word's low half first -- on any
+// other an ARGB8 word, each component a byte of 255. Before, every constant-colour blend drew with 0.
+float half_to_float(uint16_t h)
+{
+    const uint32_t s = (uint32_t)(h & 0x8000u) << 16, e = h >> 10 & 0x1Fu, m = h & 0x3FFu;
+    uint32_t x;
+    if (e == 0x1Fu) x = s | 0x7F800000u | m << 13;                  // infinity, NaN
+    else if (e) x = s | (e + 112u) << 23 | m << 13;
+    else if (!m) x = s;                                             // zero
+    else {                                                          // a subnormal: normalized
+        uint32_t ee = 113u, mm = m;
+        while (!(mm & 0x400u)) { mm <<= 1; ee--; }
+        x = s | ee << 23 | (mm & 0x3FFu) << 13;
+    }
+    float f;
+    memcpy(&f, &x, 4);
+    return f;
+}
+void blend_constants(const State& st, float out[4])
+{
+    const Raster& ra = st.raster;
+    if ((st.surface.color_format & 0x1Fu) == RSX_SURFACE_FMT_F_W16Z16Y16X16) {
+        out[0] = half_to_float((uint16_t)ra.blend_color); out[1] = half_to_float((uint16_t)(ra.blend_color >> 16));
+        out[2] = half_to_float((uint16_t)ra.blend_color2); out[3] = half_to_float((uint16_t)(ra.blend_color2 >> 16));
+    } else {
+        out[0] = (float)(ra.blend_color >> 16 & 0xFFu) / 255.0f; out[1] = (float)(ra.blend_color >> 8 & 0xFFu) / 255.0f;
+        out[2] = (float)(ra.blend_color & 0xFFu) / 255.0f; out[3] = (float)(ra.blend_color >> 24) / 255.0f;
+    }
+}
+
 VkBlendOp gcm_blend_op(uint32_t e)
 {
     switch (e) {
@@ -1995,8 +2136,8 @@ VkResult make_pipeline(const PipeState& in, VkShaderModule vsm, VkShaderModule f
     ds.front = face; ds.back = face;
     ds.minDepthBounds = 0.0f; ds.maxDepthBounds = 1.0f;
     VkPipelineColorBlendAttachmentState cba = {};
-    cba.blendEnable = asp && s.blend ? VK_TRUE : VK_FALSE;
-    if (asp) {
+    cba.blendEnable = s.blend ? VK_TRUE : VK_FALSE;   // a PPFX pipeline's only for the depth of field's fold (below)
+    if (asp || s.blend) {
         cba.srcColorBlendFactor = gcm_blend_factor(s.blend_sf_rgb); cba.dstColorBlendFactor = gcm_blend_factor(s.blend_df_rgb);
         cba.colorBlendOp = gcm_blend_op(s.blend_eq_rgb);
         cba.srcAlphaBlendFactor = gcm_blend_factor(s.blend_sf_a); cba.dstAlphaBlendFactor = gcm_blend_factor(s.blend_df_a);
@@ -3772,9 +3913,1054 @@ void occ_begin(Batch& b, const Rec* r, float scale = 1.0f);   // R6: a counted d
 void occ_end(Batch& b);
 void asp_describe_line(const Rec* r);
 static bool skip_fp(uint64_t hash);
+// ---- beta.7 G0 (development; docs/BETA7_GRAPHICS_PLAN.md) ------------------------------------------------------
+// DOTHEROES_PPFX_PASSTIME=1: while a file passtime.on is in the working directory (a drive's `touch`), every PPFX
+// draw's GPU time is kept by its place in its frame (pass 0, 1, ...), and the frame's other GPU work beside it; the
+// 30th measured frame is described pass by pass -- its target, and the source of every texture it samples. Written
+// in the report (passtime / passmap lines). Gameplay only: frames before the trigger are never counted.
+// The area-filtered copy (beta.7 #19, the rendering resolution's rule above; G0 compared it as DOTHEROES_DOF_AREA):
+// halving blits (each an exact 2x2 average) while the image is at least twice the game's size, then one linear blit
+// to the game's size (every pixel read). Every channel is averaged, the alpha (the depth-of-field factor) included.
+int pt_on()
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DOTHEROES_PPFX_PASSTIME"); on = e && *e == '1'; }
+    return on;
+}
+int area_on()
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("DOTHEROES_PPFX_AREA_COPY");
+        on = !(e && *e == '0');
+        if (!on) fprintf(stderr, "[ppfx] DOTHEROES_PPFX_AREA_COPY=0: reduced copies read scaled targets directly\n");
+    }
+    return on;
+}
+constexpr int kPtMax = 80;
+struct PtPass { uint64_t n = 0, ns = 0; std::string desc; };
+std::mutex s_pt_lock;
+PtPass s_pt[kPtMax];
+std::set<uint32_t> s_pt_frames;          // the frames measured
+uint32_t s_pt_frame = ~0u, s_pt_idx = 0, s_pt_nmeasured = 0;
+bool s_pt_measuring = false;
+uint64_t s_pt_ao = 0;                   // beta.7 G6b: the ambient occlusion's passes
+uint64_t s_pt_hdr = 0;                  // beta.7 HDR H2: the highlights' capture and gain passes
+uint64_t s_pt_other[4] = {};             // the measured frames' other sections: draws (scene, HUD), copies, readbacks, other
+uint64_t s_pt_total = 0;
+std::string s_pt_map;                    // the described frame
+int pt_pass(const Rec* r)
+{
+    if (!pt_on()) return -1;
+    if (r->frame != s_pt_frame) {
+        s_pt_frame = r->frame; s_pt_idx = 0;
+        FILE* f = fopen("passtime.on", "rb");
+        s_pt_measuring = f != nullptr;
+        if (f) fclose(f);
+        if (s_pt_measuring) { std::lock_guard<std::mutex> g(s_pt_lock); s_pt_frames.insert(r->frame); s_pt_nmeasured++; }
+    }
+    const int i = (int)s_pt_idx++;
+    return s_pt_measuring && i < kPtMax ? i : -1;
+}
+bool pt_describing() { return s_pt_measuring && s_pt_nmeasured == 30; }
+void pt_account(uint32_t frame, uint8_t sect, uint64_t d)
+{
+    std::lock_guard<std::mutex> g(s_pt_lock);
+    if (!s_pt_frames.count(frame)) return;
+    s_pt_total += d;
+    if (sect >= 16) { s_pt[sect - 16].n++; s_pt[sect - 16].ns += d; }
+    else if (sect == kSectAo) s_pt_ao += d;
+    else if (sect == kSectHdr) s_pt_hdr += d;
+    else s_pt_other[sect < 4 ? sect : 3] += d;
+}
+std::string img_desc(const Img* o)
+{
+    char t[160];
+    snprintf(t, sizeof t, "%ux%u (game %ux%u, scale %.2f, format %d)", o->w, o->h, o->gw, o->gh, o->sc, (int)o->fmt);
+    return t;
+}
+struct AreaCopy { std::vector<Img*> steps; uint32_t wgen = ~0u; };
+// beta.7 G5 (development): the sampler census -- DOTHEROES_PPFX_SAMPLER_CENSUS=1, frames while passtime.on is present
+// (gameplay only). A class: 3D (the draw depth-tests) or 2D; a texture or a render target; the min and mag filters
+// (GCM's codes: min 1 nearest, 2 linear, 3-6 with mipmaps -- 3 nearest/nearest, 4 linear/nearest, 5 nearest/linear,
+// 6 linear/linear; mag 1 nearest, 2 linear); mipmapped (more than one level); the game's anisotropy code.
+// DOTHEROES_PPFX_SAMPLER_CENSUS=2 counts every frame (the map sweep: no trigger file).
+int census_on()
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DOTHEROES_PPFX_SAMPLER_CENSUS"); on = e && *e == '1' ? 1 : e && *e == '2' ? 2 : 0; }
+    return on;
+}
+struct CensusClass { uint64_t units = 0; std::set<uint64_t> tex; };
+std::mutex s_cs_lock;
+std::map<uint32_t, CensusClass> s_cs;
+std::set<uint32_t> s_cs_frames;
+uint32_t s_cs_frame = ~0u;
+bool s_cs_measuring = false;
+void census_count(const Rec* r, bool is3d, bool is_target, const Texture& tx, const Sampler& sm)
+{
+    if (r->frame != s_cs_frame) {
+        s_cs_frame = r->frame;
+        FILE* f = census_on() == 2 ? nullptr : fopen("passtime.on", "rb");
+        s_cs_measuring = census_on() == 2 || f != nullptr;
+        if (f) fclose(f);
+        if (s_cs_measuring) { std::lock_guard<std::mutex> g(s_cs_lock); s_cs_frames.insert(r->frame); }
+    }
+    if (!s_cs_measuring) return;
+    const uint32_t k = (uint32_t)is3d << 20 | (uint32_t)is_target << 19 | (sm.min_filter & 7) << 12 | (sm.mag_filter & 7) << 8 |
+                       (uint32_t)(tx.mipmap > 1) << 4 | (sm.max_aniso & 7);
+    std::lock_guard<std::mutex> g(s_cs_lock);
+    CensusClass& c = s_cs[k];
+    c.units++;
+    c.tex.insert((uint64_t)tx.location << 63 | (uint64_t)tx.offset << 16 | tx.format);
+}
+std::unordered_map<Img*, AreaCopy> s_area;
+uint64_t s_area_made = 0;
+Img* area_copy(Batch& b, Img* src)
+{
+    AreaCopy& a = s_area[src];
+    if (a.wgen == src->wgen && !a.steps.empty()) return a.steps.back();
+    std::vector<std::pair<uint32_t, uint32_t>> sz;
+    uint32_t w = src->w, h = src->h;
+    while (w >= 2 * src->gw && h >= 2 * src->gh) { w /= 2; h /= 2; sz.push_back({ w, h }); }
+    if (w != src->gw || h != src->gh) sz.push_back({ src->gw, src->gh });
+    if (sz.empty()) return src;
+    while (a.steps.size() > sz.size()) { s_retired.push_back(a.steps.back()); a.steps.pop_back(); }
+    for (size_t i = 0; i < sz.size(); i++) {
+        if (i < a.steps.size() && a.steps[i]->fmt == src->fmt && a.steps[i]->w == sz[i].first && a.steps[i]->h == sz[i].second)
+            continue;
+        Img* o = make_image(src->fmt, sz[i].first, sz[i].second, 1, src->bpp, false);
+        if (!o) return src;
+        o->gw = src->gw; o->gh = src->gh; o->sc = 1.0f; o->written = 1;
+        if (i < a.steps.size()) { s_retired.push_back(a.steps[i]); a.steps[i] = o; } else a.steps.push_back(o);
+    }
+    Img* from = src;
+    for (Img* to : a.steps) {
+        access(b.cb, from, kCopySrc);
+        access(b.cb, to, kCopyDst);
+        VkImageBlit bl = {};
+        bl.srcSubresource = bl.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        bl.srcOffsets[1] = { (int32_t)from->w, (int32_t)from->h, 1 };
+        bl.dstOffsets[1] = { (int32_t)to->w, (int32_t)to->h, 1 };
+        F.vkCmdBlitImage(b.cb, from->img, layout_of(from), to->img, layout_of(to), 1, &bl, VK_FILTER_LINEAR);
+        from = to;
+    }
+    mark(b, kSectCopy);
+    a.wgen = src->wgen;
+    s_area_made++;
+    stats().n_area_copies++;
+    return a.steps.back();
+}
+
+// ---- beta.7 G2 (issue #18): the depth of field's strength ------------------------------------------------------
+// DOTHEROES_DOF_STRENGTH, 0-100 (100, the game's own look, by default; the in-game menu sets it live through
+// dotheroes_set_dof_strength). The depth of field's composite is the PPFX draw into the frame's own target that
+// samples a snapshot of it -- the field's pass 9, the first temple's pass 4 (docs/BETA7_GRAPHICS_PLAN.md section 13):
+//   100   drawn as the game draws it;
+//   0     not drawn: the frame stays as the scene drew it, and the post-effects after it (bloom, glare, star, the
+//         final composite) go on from that;
+//   else  drawn, then mixed with the snapshot it was drawn from (the sharp frame) by a pass of our own:
+//         out = sharp + s (composite - sharp) -- the same blur, less of it, never more than the game's.
+std::atomic<int> s_dof{ -1 };
+int dof_now()
+{
+    int v = s_dof.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = getenv("DOTHEROES_DOF_STRENGTH");
+        v = e && *e ? atoi(e) : 100;
+        v = v < 0 ? 0 : v > 100 ? 100 : v;
+        s_dof.store(v, std::memory_order_relaxed);
+        if (v != 100) fprintf(stderr, "[ppfx] the depth of field's strength: %d%%\n", v);
+    }
+    return v;
+}
+// The depth of field below 100%: the mix with the sharp frame folded into the composite's own blending (the default:
+// no extra full-screen pass), or (DOTHEROES_DOF_MIX=pass, development, for comparisons) the separate mix pass below,
+// as beta.7's G2 first drew it
+bool dof_mix_folded()
+{
+    static int f = -1;
+    if (f < 0) {
+        const char* e = getenv("DOTHEROES_DOF_MIX");
+        f = !(e && !strcmp(e, "pass"));
+        fprintf(stderr, "[ppfx] the depth of field's mix below full strength: %s\n", f ? "folded into the composite" : "its own pass");
+    }
+    return f != 0;
+}
+// the mix: a full-frame triangle sampling unit 0 (the composite's own snapshot, in the composite's own descriptor
+// set), blended into the target by the constant alpha: dst = src (1 - s) + dst s
+const char* const kDofMixVs =
+    "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+    "VO main(uint id : SV_VertexID) {\n"
+    "    VO o; float2 p = float2((id << 1) & 2, id & 2);\n"
+    "    o.uv = p; o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0); return o;\n"
+    "}\n";
+const char* const kDofMixPs =
+    "Texture2D    rsx_tex[16] : register(t0);\n"
+    "SamplerState rsx_samp[16] : register(s0);\n"
+    "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+    "float4 main(VO i) : SV_TARGET0 { return rsx_tex[0].Sample(rsx_samp[0], i.uv); }\n";
+std::map<VkFormat, VkPipeline> s_dofmix;
+bool s_dofmix_failed = false;
+VkPipeline dofmix_pipeline(VkFormat rt)
+{
+    auto it = s_dofmix.find(rt);
+    if (it != s_dofmix.end()) return it->second;
+    if (s_dofmix_failed) return VK_NULL_HANDLE;
+    VkShaderModule vsm = spirv_module(kDofMixVs, RSX_SHADER_STAGE_VERTEX), fsm = spirv_module(kDofMixPs, RSX_SHADER_STAGE_FRAGMENT);
+    VkPipeline p = VK_NULL_HANDLE;
+    PipeState ps = {};
+    ps.kind = kPipeAsp; ps.rt = (uint32_t)rt; ps.df = (uint32_t)VK_FORMAT_UNDEFINED;
+    ps.color_mask = 0xFFFFFFFFu; ps.blend = 1;
+    ps.blend_sf_rgb = ps.blend_sf_a = 0x8004;   // ONE_MINUS_CONSTANT_ALPHA: the sharp frame's share
+    ps.blend_df_rgb = ps.blend_df_a = 0x8003;   // CONSTANT_ALPHA: the composite's
+    ps.blend_eq_rgb = ps.blend_eq_a = 0x8006;   // ADD
+    if (!vsm || !fsm || make_pipeline(ps, vsm, fsm, &p) != VK_SUCCESS || !p) {
+        s_dofmix_failed = true;
+        report_add("render: the depth of field's mix pass could not be made -- its strength is all (above 0) or nothing");
+        return VK_NULL_HANDLE;
+    }
+    return s_dofmix[rt] = p;
+}
+
+// ---- beta.7 G6b (experimental): ambient occlusion (docs/BETA7_GRAPHICS_PLAN.md section 22) -------------------------
+// DOTHEROES_SHADOW_OCCLUSION=<strength %> (0: off, the default -- nothing made, tracked or drawn). Once a frame, on the scene's
+// colour target (the frame-size target most of the frame's depth-tested draws went to), right before the first
+// post-effects draw that samples it -- the scene complete, its depth of field and bloom still to come, the HUD after:
+//   1. the occlusion, from the scene's depth: view-space positions from the depth (1/(1-z) is proportional to the
+//      distance for this game's perspective depth; DOTHEROES_AO_FOV, the vertical field of view in degrees, sets the
+//      lateral scale -- a wrong value keeps planes planar, so flat ground stays unoccluded), the normal from the
+//      flatter neighbour on each axis (no halo at silhouettes), a spiral of DOTHEROES_AO_SAMPLES samples within
+//      DOTHEROES_AO_RADIUS of the screen's height, each occluding by its angle above the surface, fading with distance;
+//   2. a depth-aware blur, both directions (the samples' rotation noise removed, no bleeding across depth edges);
+//   3. the scene's RGB multiplied by it (blending; the alpha -- the depth of field's factor -- untouched).
+// DOTHEROES_AO_VIEW=1 (development): the occlusion alone in place of the scene, for pictures. DOTHEROES_AO_PAIRS=<n>
+// (development): each `touch aopair.on` in the run directory reads back the next n frames' scene before and after
+// the occlusion (ao_pre_/ao_post_<frame>.ppm).
+// the defaults: the field of view measured indoors (the temple's walls stand at 90 degrees to its floor at 30), the
+// radius and bias chosen from 0.04-0.12 and 0.10-0.25 on four scenes (docs/BETA7_GRAPHICS_PLAN.md section 22)
+// Settings > Graphics > Ambient occlusion (DOTHEROES_SHADOW_OCCLUSION: off, the default, or on -- kAoOn's strength), live in the
+// in-game menu; a percentage (development) sets the strength itself. Turned off, its images are released (retired:
+// destroyed once no batch in flight uses them) at the next post-effects draw; its pipelines stay (made once).
+constexpr int kAoOn = 100;
+std::atomic<int> s_ao_strength{ -1 };   // percent; 0 off
+std::atomic<uint64_t> s_ao_switches{ 0 };
+struct AoCfg { int on = -1; float strength = 0, radius = 0.10f, fov = 30.0f, bias = 0.15f; int samples = 12, view = 0, half = 1; };
+// The occlusion pass reads the depth a quarter of a full-resolution texel in: at half resolution its pixel centres, and
+// its neighbour reads one full-resolution texel away, fall exactly on the boundary between two depth texels, where a
+// NEAREST read takes whichever texel the GPU's rounding gives -- on NVIDIA it flipped across the image, so flat ground
+// was rebuilt with steps and shaded in bands (beta.7 review). DOTHEROES_AO_NUDGE=<full-resolution texels, under 0.5>
+// (development): another offset; 0 reads on the boundaries as before, for comparisons.
+constexpr float kAoNudge = 0.25f;
+float ao_nudge()
+{
+    static float n = -1.0f;
+    if (n < 0.0f) {
+        const char* e = getenv("DOTHEROES_AO_NUDGE");
+        n = e && *e ? (float)atof(e) : kAoNudge;
+        if (!(n >= 0.0f && n < 0.5f)) n = kAoNudge;
+    }
+    return n;
+}
+AoCfg& ao_cfg()
+{
+    static AoCfg c;
+    if (c.on < 0) {
+        const char* e = getenv("DOTHEROES_SHADOW_OCCLUSION");
+        const int pc = !e ? 0 : !strcmp(e, "on") ? kAoOn : !strcmp(e, "off") ? 0 : atoi(e) > 0 ? atoi(e) : 0;
+        c.on = pc > 0 ? 1 : 0;
+        c.strength = pc / 100.0f;
+        int expect = -1;
+        s_ao_strength.compare_exchange_strong(expect, pc, std::memory_order_relaxed);
+        if ((e = getenv("DOTHEROES_AO_RADIUS")) && atof(e) > 0) c.radius = (float)atof(e);
+        if ((e = getenv("DOTHEROES_AO_FOV")) && atof(e) > 1) c.fov = (float)atof(e);
+        if ((e = getenv("DOTHEROES_AO_BIAS")) && atof(e) >= 0) c.bias = (float)atof(e);
+        if ((e = getenv("DOTHEROES_AO_SAMPLES")) && atoi(e) > 0) c.samples = atoi(e) < 32 ? atoi(e) : 32;
+        if ((e = getenv("DOTHEROES_AO_VIEW"))) c.view = *e == '1';
+        if ((e = getenv("DOTHEROES_AO_HALF"))) c.half = *e != '0';
+        if (c.on)
+            fprintf(stderr, "[ppfx] ambient occlusion (DOTHEROES_SHADOW_OCCLUSION): strength %d%%, radius %.3f of the "
+                            "height, fov %.0f, bias %.2f, %d samples, %s resolution%s\n", pc, c.radius, c.fov, c.bias,
+                    c.samples, c.half ? "half" : "full", c.view ? ", the occlusion alone (DOTHEROES_AO_VIEW)" : "");
+    }
+    return c;
+}
+int ao_strength_now()
+{
+    const int v = s_ao_strength.load(std::memory_order_relaxed);
+    if (v >= 0) return v;
+    ao_cfg();
+    return s_ao_strength.load(std::memory_order_relaxed);
+}
+bool ao_on() { return ao_strength_now() > 0; }
+struct AoCand { Img* d = nullptr; uint32_t n = 0; };
+struct AoState {
+    bool tried = false, ok = false;
+    VkPipeline occ = VK_NULL_HANDLE, blur = VK_NULL_HANDLE;
+    std::unordered_map<uint32_t, VkPipeline> comp;   // by the scene target's format
+    VkSampler pt = VK_NULL_HANDLE;
+    Img *a = nullptr, *b = nullptr;
+    uint32_t frame = ~0u, done = ~0u;                // the frame the candidates are of; the frame done
+    std::unordered_map<Img*, AoCand> cand;
+    uint64_t runs = 0, no_scene = 0, frames_seen = 0, released = 0;
+} s_ao;
+// AO turned off: its images retired (destroyed once no batch in flight uses them), the frame's candidates forgotten
+void ao_release()
+{
+    for (Img** o : { &s_ao.a, &s_ao.b })
+        if (*o) { s_retired.push_back(*o); stats().n_retired++; *o = nullptr; s_ao.released++; }
+    s_ao.cand.clear();
+    s_ao.frame = ~0u;
+}
+const char* const kAoVs =
+    "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+    "VO main(uint id : SV_VertexID) {\n"
+    "    VO o; float2 p = float2((id << 1) & 2, id & 2);\n"
+    "    o.uv = p; o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0); return o;\n"
+    "}\n";
+// fp_constants[0] = (1/w, 1/h, w, h); [1] = (tan(fovY/2), tan(fovX/2), radius in pixels, strength);
+// [2] = (bias, samples, blur direction, blur step); fp_alpha.x the occlusion pass's depth-read offset (full-resolution
+// texels, ao_nudge)
+const char* const kAoPrefix =
+    "Texture2D    rsx_tex[16] : register(t0);\n"
+    "SamplerState rsx_samp[16] : register(s0);\n"
+    "cbuffer PSConstants : register(b1) { float4 fp_constants[3]; float4 fp_alpha; };\n"
+    "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n";
+const char* const kAoOccPs =
+    "float lin(float z) { return 1.0 / max(1.0 - z, 1e-7); }\n"
+    "float dep(float2 uv) { return rsx_tex[0].SampleLevel(rsx_samp[0], uv + fp_alpha.x * fp_constants[0].xy, 0).r; }\n"
+    "float3 pos(float2 uv, float L) { float2 n = uv * 2.0 - 1.0;\n"
+    "    return float3(n.x * fp_constants[1].y * L, -n.y * fp_constants[1].x * L, L); }\n"
+    "float3 posat(float2 uv) { return pos(uv, lin(dep(uv))); }\n"
+    "float4 main(VO i) : SV_TARGET0 {\n"
+    "    const float2 px = fp_constants[0].xy;\n"
+    "    const float z = dep(i.uv);\n"
+    "    if (z >= 0.99999) return float4(1.0, 65000.0, 0.0, 1.0);\n"
+    "    const float L = lin(z);\n"
+    "    const float3 P = pos(i.uv, L);\n"
+    "    const float3 pr = posat(i.uv + float2(px.x, 0.0)), pl = posat(i.uv - float2(px.x, 0.0));\n"
+    "    const float3 pd = posat(i.uv + float2(0.0, px.y)), pu = posat(i.uv - float2(0.0, px.y));\n"
+    "    const float3 dx = abs(pr.z - P.z) < abs(P.z - pl.z) ? pr - P : P - pl;\n"
+    "    const float3 dy = abs(pd.z - P.z) < abs(P.z - pu.z) ? pd - P : P - pu;\n"
+    "    float3 n = normalize(cross(dx, dy));\n"
+    "    if (dot(n, P) > 0.0) n = -n;\n"
+    "    const float rpx = fp_constants[1].z;\n"
+    "    const float R = rpx * px.x * 2.0 * fp_constants[1].y * L;\n"
+    "    const float R2 = R * R;\n"
+    "    const float2 pix = i.uv * fp_constants[0].zw;\n"
+    "    const float rot = 6.2831853 * frac(52.9829189 * frac(dot(pix, float2(0.06711056, 0.00583715))));\n"
+    "    const int N = (int)fp_constants[2].y;\n"
+    "    float sum = 0.0;\n"
+    "    for (int k = 0; k < N; k++) {\n"
+    "        const float a = ((float)k + 0.5) / (float)N;\n"
+    "        const float ang = a * 43.982297 + rot;\n"
+    "        const float2 uq = i.uv + float2(cos(ang), sin(ang)) * (a * rpx) * px;\n"
+    "        const float3 v = posat(uq) - P;\n"
+    "        const float vv = dot(v, v);\n"
+    "        const float w = saturate(1.0 - vv / R2) * saturate(2.0 - abs(v.z) / R * 2.0);\n"
+    "        sum += w * max(dot(v, n) * rsqrt(vv + 1e-6 * R2) - fp_constants[2].x, 0.0);\n"
+    "    }\n"
+    "    const float A = saturate(1.0 - fp_constants[1].w * 2.0 * sum / (float)N);\n"
+    "    return float4(A, L, 0.0, 1.0);\n"
+    "}\n";
+const char* const kAoBlurPs =
+    "float4 main(VO i) : SV_TARGET0 {\n"
+    "    const float2 px = fp_constants[0].xy;\n"
+    "    const float2 d = (fp_constants[2].z < 0.5 ? float2(px.x, 0.0) : float2(0.0, px.y)) * fp_constants[2].w;\n"
+    "    const float4 c0 = rsx_tex[0].SampleLevel(rsx_samp[0], i.uv, 0);\n"
+    "    if (c0.g > 60000.0) return c0;\n"
+    "    float s = c0.r * 0.2270270, ws = 0.2270270;\n"
+    "    for (int k = 1; k <= 4; k++) {\n"
+    "        const float g = k == 1 ? 0.1945946 : k == 2 ? 0.1216216 : k == 3 ? 0.0540541 : 0.0162162;\n"
+    "        for (int sg = -1; sg <= 1; sg += 2) {\n"
+    "            const float4 c = rsx_tex[0].SampleLevel(rsx_samp[0], i.uv + d * (float)(k * sg), 0);\n"
+    "            const float w = g * saturate(1.0 - abs(c.g - c0.g) / c0.g * 40.0);\n"
+    "            s += c.r * w; ws += w;\n"
+    "        }\n"
+    "    }\n"
+    "    return float4(s / ws, c0.g, 0.0, 1.0);\n"
+    "}\n";
+const char* const kAoCompPs =
+    "float4 main(VO i) : SV_TARGET0 {\n"
+    "    const float2 hs = fp_constants[0].zw;\n"
+    "    const float z = rsx_tex[1].SampleLevel(rsx_samp[1], i.uv, 0).r;\n"
+    "    if (z >= 0.99999) return float4(1.0, 1.0, 1.0, 1.0);\n"
+    "    const float L0 = 1.0 / max(1.0 - z, 1e-7);\n"
+    "    const float2 t = i.uv * hs - 0.5;\n"
+    "    const float2 f = frac(t);\n"
+    "    const float2 base = (floor(t) + 0.5) / hs;\n"
+    "    float s = 0.0, ws = 0.0;\n"
+    "    for (int k = 0; k < 4; k++) {\n"
+    "        const float ox = (float)(k & 1), oy = (float)(k >> 1);\n"
+    "        const float4 c = rsx_tex[0].SampleLevel(rsx_samp[0], base + float2(ox, oy) / hs, 0);\n"
+    "        const float bw = (ox > 0.5 ? f.x : 1.0 - f.x) * (oy > 0.5 ? f.y : 1.0 - f.y) + 1e-4;\n"
+    "        const float w = bw * saturate(1.0 - abs(c.g - L0) / L0 * 20.0);\n"
+    "        s += c.r * w; ws += w;\n"
+    "    }\n"
+    "    const float a = ws > 1e-5 ? s / ws : rsx_tex[0].SampleLevel(rsx_samp[0], i.uv, 0).r;\n"
+    "    return float4(a, a, a, 1.0);\n"
+    "}\n";
+bool ao_ready()
+{
+    if (s_ao.tried) return s_ao.ok;
+    s_ao.tried = true;
+    VkShaderModule vsm = spirv_module(kAoVs, RSX_SHADER_STAGE_VERTEX);
+    VkShaderModule fo = spirv_module(std::string(kAoPrefix) + kAoOccPs, RSX_SHADER_STAGE_FRAGMENT);
+    VkShaderModule fb = spirv_module(std::string(kAoPrefix) + kAoBlurPs, RSX_SHADER_STAGE_FRAGMENT);
+    PipeState st = {};
+    st.kind = kPipeAsp; st.rt = (uint32_t)VK_FORMAT_R16G16B16A16_SFLOAT; st.df = (uint32_t)VK_FORMAT_UNDEFINED;
+    st.color_mask = 0xFFFFFFFFu;
+    VkSamplerCreateInfo ci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    ci.magFilter = ci.minFilter = VK_FILTER_NEAREST; ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    ci.addressModeU = ci.addressModeV = ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    s_ao.ok = vsm && fo && fb && make_pipeline(st, vsm, fo, &s_ao.occ) == VK_SUCCESS && s_ao.occ &&
+              make_pipeline(st, vsm, fb, &s_ao.blur) == VK_SUCCESS && s_ao.blur &&
+              F.vkCreateSampler(D.device, &ci, nullptr, &s_ao.pt) == VK_SUCCESS;
+    if (!s_ao.ok) report_add("render: ambient occlusion: its passes could not be made -- off");
+    return s_ao.ok;
+}
+VkPipeline ao_comp_pipeline(VkFormat rt)
+{
+    auto it = s_ao.comp.find((uint32_t)rt);
+    if (it != s_ao.comp.end()) return it->second;
+    VkShaderModule vsm = spirv_module(kAoVs, RSX_SHADER_STAGE_VERTEX);
+    VkShaderModule fc = spirv_module(std::string(kAoPrefix) + kAoCompPs, RSX_SHADER_STAGE_FRAGMENT);
+    PipeState st = {};
+    st.kind = kPipeAsp; st.rt = (uint32_t)rt; st.df = (uint32_t)VK_FORMAT_UNDEFINED;
+    st.color_mask = 0x00FFFFFFu;   // RGB: the alpha (the depth of field's factor) kept
+    st.blend = 1;
+    st.blend_sf_rgb = st.blend_sf_a = ao_cfg().view ? 1u : 0x0306u;   // DST_COLOR: the scene times the occlusion
+    st.blend_df_rgb = st.blend_df_a = 0;                              // ZERO
+    st.blend_eq_rgb = st.blend_eq_a = 0x8006;                         // ADD
+    VkPipeline p = VK_NULL_HANDLE;
+    if (!vsm || !fc || make_pipeline(st, vsm, fc, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    if (!p) report_add("render: ambient occlusion: its composite could not be made for a target format -- off there");
+    return s_ao.comp[(uint32_t)rt] = p;
+}
+Img* ao_image(Img*& o, uint32_t w, uint32_t h)
+{
+    if (o && o->w == w && o->h == h) return o;
+    if (o) s_retired.push_back(o);
+    o = make_image(VK_FORMAT_R16G16B16A16_SFLOAT, w, h, 1, 8, true);
+    if (o) { o->gw = w; o->gh = h; }
+    return o;
+}
+// one full-screen pass of ours into dst, sampling src (unit 0; a depth image through its depth view)
+bool ao_pass(Batch& b, VkPipeline p, Img* dst, Img* src, const float (&c)[16], Img* src2 = nullptr)
+{
+    const VkDeviceSize o = upload(b, c, sizeof c);
+    if (o == ~(VkDeviceSize)0 || b.sets >= kSets) return false;
+    VkDescriptorSetAllocateInfo dai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    dai.descriptorPool = b.dp; dai.descriptorSetCount = 1; dai.pSetLayouts = &s_dsl;
+    VkDescriptorSet set;
+    if (F.vkAllocateDescriptorSets(D.device, &dai, &set) != VK_SUCCESS) return false;
+    b.sets++;
+    VkDescriptorImageInfo ii[16], si[16];
+    Img* srcs[16] = {};
+    for (uint32_t u = 0; u < 16; u++) {
+        ii[u] = { VK_NULL_HANDLE, s_dummy->view, sampled_layout() };
+        si[u] = { s_dummy_smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+    }
+    ii[0].imageView = src->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? depth_sample_view(src) : src->view;
+    si[0].sampler = s_ao.pt; srcs[0] = src;
+    if (src2) {
+        ii[1].imageView = src2->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? depth_sample_view(src2) : src2->view;
+        si[1].sampler = s_ao.pt; srcs[1] = src2;
+    }
+    VkDescriptorBufferInfo bi[2] = { { b.up.b, o, sizeof c }, { b.up.b, o, sizeof c } };
+    write_set(set, bi, ii, si, srcs);
+    access(b.cb, src, kSampled);
+    if (src2) access(b.cb, src2, kSampled);
+    access(b.cb, dst, kAttach);
+    VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rbi.renderPass = render_pass(dst->fmt); rbi.framebuffer = framebuffer(dst);
+    rbi.renderArea = { { 0, 0 }, { dst->w, dst->h } };
+    F.vkCmdBeginRenderPass(b.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    F.vkCmdBindPipeline(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    VkViewport v = { 0.0f, 0.0f, (float)dst->w, (float)dst->h, 0.0f, 1.0f };
+    F.vkCmdSetViewport(b.cb, 0, 1, &v);
+    VkRect2D sc = { { 0, 0 }, { dst->w, dst->h } };
+    F.vkCmdSetScissor(b.cb, 0, 1, &sc);
+    F.vkCmdSetStencilReference(b.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    F.vkCmdSetDepthBias(b.cb, 0.0f, 0.0f, 0.0f);
+    const float bc[4] = { 0, 0, 0, 0 };
+    F.vkCmdSetBlendConstants(b.cb, bc);
+    F.vkCmdBindDescriptorSets(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pl, 0, 1, &set, 0, nullptr);
+    F.vkCmdBindVertexBuffers(b.cb, 0, 1, &b.up.b, &o);
+    F.vkCmdDraw(b.cb, 3, 1, 0, 0);
+    F.vkCmdEndRenderPass(b.cb);
+    dst->written = 1;
+    return true;
+}
+int s_ao_pairs = -1, s_ao_left = 0;   // DOTHEROES_AO_PAIRS: frames a trigger arms; the frames still to read
+bool ao_pair_wanted()
+{
+    if (s_ao_pairs < 0) { const char* e = getenv("DOTHEROES_AO_PAIRS"); s_ao_pairs = e ? atoi(e) : 0; }
+    if (s_ao_pairs <= 0) return false;
+    if (!s_ao_left) {   // a new `touch aopair.on` (the run directory): the next n frames, and the trigger consumed
+        FILE* f = fopen("aopair.on", "rb");
+        if (!f) return false;
+        fclose(f);
+        remove("aopair.on");
+        s_ao_left = s_ao_pairs;
+    }
+    s_ao_left--;
+    return true;
+}
+float ao_half(uint16_t h)
+{
+    const uint32_t e = h >> 10 & 31, m = h & 1023;
+    const float v = e == 0 ? m / 16777216.0f : e == 31 ? 65504.0f : ldexpf(1.0f + m / 1024.0f, (int)e - 15);
+    return h & 0x8000 ? -v : v;
+}
+void ao_readback(Batch& b, Img* t, const char* tag)
+{
+    const uint32_t bpp = t->fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u : 4u;
+    const VkDeviceSize bytes = (VkDeviceSize)t->w * t->h * bpp;
+    Buf a = rb_take(bytes);
+    if (!a.b) return;
+    VkBufferImageCopy c = {};
+    c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    c.imageExtent = { t->w, t->h, 1 };
+    access(b.cb, t, kCopySrc);
+    F.vkCmdCopyImageToBuffer(b.cb, t->img, layout_of(t), a.b, 1, &c);
+    const uint32_t w = t->w, h = t->h;
+    const std::string name = std::string("ao_") + tag + "_" + std::to_string(b.frame) + ".ppm";
+    b.done.push_back([a, bytes, w, h, bpp, name] {
+        if (FILE* f = fopen(name.c_str(), "wb")) {
+            fprintf(f, "P6\n%u %u\n255\n", w, h);
+            std::vector<uint8_t> row((size_t)w * 3);
+            for (uint32_t y = 0; y < h; y++) {
+                const uint8_t* p = a.p + (size_t)y * w * bpp;
+                for (uint32_t x = 0; x < w; x++)
+                    for (int k = 0; k < 3; k++) {
+                        if (bpp == 4) { row[x * 3 + k] = p[x * 4 + k]; continue; }
+                        uint16_t hv;
+                        memcpy(&hv, p + x * 8 + k * 2, 2);
+                        const float v = ao_half(hv);
+                        row[x * 3 + k] = (uint8_t)(v <= 0.0f ? 0 : v >= 1.0f ? 255 : (int)(v * 255.0f + 0.5f));
+                    }
+                fwrite(row.data(), 1, row.size(), f);
+            }
+            fclose(f);
+        }
+        std::lock_guard<std::mutex> g(s_cmp_lock);
+        s_rb_pool.insert({ bytes, a });
+    });
+}
+// the occlusion's own image (RGBA16F: the occlusion, the linear depth), raw, as ao_term_<frame>_<w>x<h>.bin
+void ao_readback_term(Batch& b, Img* t)
+{
+    const VkDeviceSize bytes = (VkDeviceSize)t->w * t->h * 8;
+    Buf a = rb_take(bytes);
+    if (!a.b) return;
+    VkBufferImageCopy c = {};
+    c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    c.imageExtent = { t->w, t->h, 1 };
+    access(b.cb, t, kCopySrc);
+    F.vkCmdCopyImageToBuffer(b.cb, t->img, layout_of(t), a.b, 1, &c);
+    const std::string name = "ao_term_" + std::to_string(b.frame) + "_" + std::to_string(t->w) + "x" + std::to_string(t->h) + ".bin";
+    b.done.push_back([a, bytes, name] {
+        if (FILE* f = fopen(name.c_str(), "wb")) { fwrite(a.p, 1, (size_t)bytes, f); fclose(f); }
+        std::lock_guard<std::mutex> g(s_cmp_lock);
+        s_rb_pool.insert({ bytes, a });
+    });
+}
+// the frame's scene: a depth-tested draw into a frame-size colour target with its depth (asp_draw)
+void ao_note(const Rec* r, Img* t, Img* d)
+{
+    if (r->frame != s_ao.frame) { s_ao.frame = r->frame; s_ao.cand.clear(); s_ao.frames_seen++; }
+    if (t->fmt != VK_FORMAT_R8G8B8A8_UNORM && t->fmt != VK_FORMAT_R16G16B16A16_SFLOAT) return;
+    if (t->gw != s_frame_gw || t->gh != s_frame_gh || d->w != t->w || d->h != t->h) return;
+    AoCand& c = s_ao.cand[t];
+    c.d = d; c.n++;
+}
+// before a post-effects draw: the first that samples the frame's scene (its most-drawn candidate) applies the
+// occlusion to it
+void ao_before_ppfx(Batch& b, const Rec* r)
+{
+    if (s_ao.done == r->frame || r->frame != s_ao.frame || s_ao.cand.empty()) return;
+    Img* scene = nullptr; AoCand best;
+    for (auto& kv : s_ao.cand) if (kv.second.n > best.n) { best = kv.second; scene = kv.first; }
+    if (!scene || best.n < 8) return;
+    const State& st = r->st;
+    const uint32_t su = r->fp ? rsx_fp_texture_units(r->fp->bytes.data(), (uint32_t)r->fp->bytes.size()) : 0;
+    bool reads = false;
+    for (uint32_t u = 0; u < 16 && !reads; u++) {
+        if (!(su >> u & 1) || !st.samp[u].enable) continue;
+        auto it = s_targets.find(akey(st.tex[u].location ? 1u : 0u, st.tex[u].offset));
+        reads = it != s_targets.end() && it->second == scene;
+    }
+    if (!reads) return;
+    s_ao.done = r->frame;
+    if (!ao_ready()) return;
+    VkPipeline comp = ao_comp_pipeline(scene->fmt);
+    Img* d = best.d;
+    const uint32_t aw = ao_cfg().half ? (scene->w + 1) / 2 : scene->w, ah = ao_cfg().half ? (scene->h + 1) / 2 : scene->h;
+    if (!comp || !d->written || !ao_image(s_ao.a, aw, ah) || !ao_image(s_ao.b, aw, ah)) {
+        s_ao.no_scene++;
+        return;
+    }
+    const AoCfg& cf = ao_cfg();
+    const float w = (float)scene->w, h = (float)scene->h;
+    const float ty = tanf(cf.fov * 0.5f * 3.14159265f / 180.0f), tx = ty * w / h;
+    float c[16] = { 1.0f / w, 1.0f / h, w, h, ty, tx, cf.radius * h, ao_strength_now() / 100.0f,
+                    cf.bias, (float)cf.samples, 0.0f, h > 720.0f ? h / 720.0f : 1.0f, ao_nudge(), 0, 0, 0 };
+    const bool pair = ao_pair_wanted();
+    if (pair) ao_readback(b, scene, "pre");
+    mark(b, kSectCopy);
+    bool ok = ao_pass(b, s_ao.occ, s_ao.a, d, c);   // the scene's metrics: its depth's pixels, the radius in them
+    float cb[16];
+    memcpy(cb, c, sizeof cb);
+    cb[0] = 1.0f / aw; cb[1] = 1.0f / ah; cb[2] = (float)aw; cb[3] = (float)ah;   // the occlusion image's
+    cb[11] = ah > 720 ? ah / 720.0f : 1.0f;
+    cb[10] = 0.0f; ok = ok && ao_pass(b, s_ao.blur, s_ao.b, s_ao.a, cb);
+    cb[10] = 1.0f; ok = ok && ao_pass(b, s_ao.blur, s_ao.a, s_ao.b, cb);
+    ok = ok && ao_pass(b, comp, scene, s_ao.a, cb, d);
+    mark(b, kSectAo);
+    (ok ? s_ao.runs : s_ao.no_scene)++;
+    if (pair) { ao_readback(b, scene, "post"); ao_readback_term(b, s_ao.a); }
+}
+
+
+extern const char* const kPresentVs;
+
+// ---- beta.7 HDR H2: the highlights (docs/BETA7_HDR.md section 3) -------------------------------------------------
+// With HDR output on (the runtime's window, or its offscreen test) and Settings > Display > HDR highlights above Off,
+// the scene's highlights go above the paper white. The light comes from the game's own 16-bit float data: the final
+// composite's tone curve -- 1 - 2^(-x) a channel, x its scene value times its exposure (and, in the dungeons'
+// variant, its light falloff), whatever the variant -- is where the game compresses the scene's highlights into the
+// 8-bit picture. So, after the composite:
+//   1. the capture: the composite drawn once more by a variant of its own program, translated on this machine from
+//      the game's and stopped at the tone curve (hl_transform: nothing of the game in our source), writing the scene's
+//      luminance in the curve's own units -- x, Rec. 709's weights of its three channels' inputs: a saturated
+//      mid-tone surface is no highlight -- into a 16-bit float image; and the composite's 8-bit picture copied (the
+//      snapshot);
+//   2. at the present, one pass of ours: below the knee (x 1.5: the castle front's brightest diffuse surfaces lie
+//      under it, measured) the gain is exactly 1; above, the game's own curve given headroom P -- P(1 - e^(-x/P)),
+//      blended in smoothly up to x 4 -- over the game's: the gain the picture is multiplied by. Only where the
+//      finished picture is still the composite's (no HUD, menu or text drawn over it since), or that picture uniformly
+//      darkened (a fade, a dark translucent panel: the highlights dimmed with it): elsewhere 1;
+//   3. the runtime's encode multiplies the game's picture, decoded to linear light, by the gain (rsx_vk_bridge_present_
+//      gain): the game's colours kept, one factor for the three channels; never under the host's overlays.
+// Off, or HDR output off: nothing of it is made or run -- SDR and H1's output exactly as before. The variants'
+// pipelines are made on a thread of their own: until one is ready its frames have no highlights (never a stall).
+extern "C" int rsx_vulkan_backend_hdr_state(void);
+extern "C" float rsx_vulkan_backend_hdr_headroom(void);
+// the strength: 0 off (H1's output), 1 low, 2 medium, 3 high; -1: DOTHEROES_HDR_HIGHLIGHTS at first use
+std::atomic<int> s_hl_level{ -1 };
+int hl_level()
+{
+    int v = s_hl_level.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = getenv("DOTHEROES_HDR_HIGHLIGHTS");
+        const int d = !e || !*e ? 2 : !strcmp(e, "off") ? 0 : !strcmp(e, "low") ? 1 : !strcmp(e, "high") ? 3 : 2;
+        int expect = -1;
+        s_hl_level.compare_exchange_strong(expect, d);
+        v = s_hl_level.load(std::memory_order_relaxed);
+    }
+    return v;
+}
+// each strength's headroom: the highest gain, the asymptote of the shoulder (the game's curve, its white at P)
+float hl_peak(int level)
+{
+    static const float k[4] = { 1.0f, 1.6f, 2.2f, 3.0f };
+    return k[level < 0 ? 0 : level > 3 ? 3 : level];
+}
+const float kHlKnee = 1.5f, kHlKneeEnd = 4.0f;
+bool hl_test_output()
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3RECOMP_VK_HDR_TEST"); on = e && *e; }
+    return on != 0;
+}
+bool hl_active() { return hl_level() > 0 && (rsx_vulkan_backend_hdr_state() != 0 || hl_test_output()); }
+// DOTHEROES_HDR_HIGHLIGHTS_REPEAT=<n> (development, timing): the capture's and the gain's passes recorded n times a
+// frame (the same result each time) -- their GPU cost the difference with n 1, over n - 1
+int hl_repeat()
+{
+    static int n = -1;
+    if (n < 0) { const char* e = getenv("DOTHEROES_HDR_HIGHLIGHTS_REPEAT"); n = e && atoi(e) > 1 ? atoi(e) : 1; }
+    return n;
+}
+
+// The composite's translated program (the decompiler's text: one instruction a line, "{ float4 _v = (float4)(EXPR);
+// ...; REG[N].MASK = _v.MASK; }") stopped at its tone curve: the line saturating 1 - e into the register whose x, y and
+// z each last came from an exp2 -- the curve's 2^(-x) terms, red, green, blue -- with the constant read there 1.0; just
+// before it, a return of the scene's luminance in the curve's units: Rec. 709's weights of -ln 2^(-x) a channel.
+// Exactly one such line, or the program is left as it is (no highlights).
+bool hl_transform(std::string& ps, const rsx_fp_constant_block& c, std::string* why)
+{
+    static const std::regex one_minus(
+        R"(^\s*\{ float4 _v = \(float4\)\(\(-\(\(([hr])\[(\d+)\]\)\.xyzw\)\) \+ \(\(fp_constants\[(\d+)\]\)\.xxxx\)\); )"
+        R"(_v = _rsx_pclamp\(_v, 0\.0, 1\.0\); ([hr])\[(\d+)\]\.xyz = _v\.xyz; \}\s*$)");
+    static const std::regex dest(R"(([hr])\[(\d+)\]\.([xyzw]+) = _v\.[xyzw]+; \}\s*$)");
+    std::vector<std::string> lines;
+    for (size_t a = 0; a <= ps.size();) {
+        size_t z = ps.find('\n', a);
+        if (z == std::string::npos) z = ps.size();
+        lines.push_back(ps.substr(a, z - a));
+        a = z + 1;
+    }
+    int at = -1, found = 0;
+    std::string reg;
+    for (size_t i = 0; i < lines.size(); i++) {
+        std::smatch m;
+        if (!std::regex_match(lines[i], m, one_minus) || m[1] != m[4] || m[2] != m[5]) continue;
+        const uint32_t n = (uint32_t)atoi(m[3].str().c_str());
+        float one = 0.0f;
+        if (n < c.count) memcpy(&one, c.values[n], 4);
+        if (one != 1.0f) continue;
+        bool ok = true;   // x, y, z each last written by an exp2
+        for (char ch : std::string("xyz")) {
+            bool seen = false;
+            for (size_t j = i; j-- > 0 && !seen;) {
+                std::smatch d;
+                if (!std::regex_search(lines[j], d, dest) || d[1] != m[1] || d[2] != m[2] ||
+                    d[3].str().find(ch) == std::string::npos) continue;
+                seen = true;
+                ok = ok && lines[j].find("exp2(") != std::string::npos;
+            }
+            ok = ok && seen;
+        }
+        if (!ok) continue;
+        found++;
+        at = (int)i;
+        reg = m[1].str() + "[" + m[2].str() + "]";
+    }
+    if (found != 1) {
+        if (why) *why = found ? "more than one tone curve" : "no tone curve of the composite's form";
+        return false;
+    }
+    lines.insert(lines.begin() + at, "    return float4(-(0.2126 * log(max(" + reg + ".x, 1e-7)) + 0.7152 * log(max(" + reg +
+                                     ".y, 1e-7)) + 0.0722 * log(max(" + reg + ".z, 1e-7))), 0.0, 0.0, 1.0);");
+    ps.clear();
+    for (size_t i = 0; i < lines.size(); i++) ps += lines[i] + (i + 1 < lines.size() ? "\n" : "");
+    return true;
+}
+
+struct HlJob { uint64_t key; PipeState s; std::string vs, ps; };
+std::mutex s_hlp_mu;
+std::condition_variable s_hlp_cv;
+std::deque<HlJob> s_hlp_jobs;
+std::unordered_map<uint64_t, int> s_hlp_state;          // 1 being made, 2 made, -1 failed (s_hlp_mu)
+std::unordered_map<uint64_t, VkPipeline> s_hlp_made;    // (s_hlp_mu)
+std::unordered_map<uint64_t, Pipe> s_hlp;               // the render thread's: taken over once made
+void hl_worker()
+{
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+    std::vector<uint32_t> words(262144);
+    auto module = [&](const std::string& text, int stage) -> VkShaderModule {
+        uint32_t nw = 0;
+        char log[64];
+        if (rsx_hlsl_to_spirv(text.c_str(), stage, words.data(), (uint32_t)words.size(), &nw, log, sizeof log) || !nw)
+            return VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo ci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+        ci.codeSize = nw * 4u; ci.pCode = words.data();
+        VkShaderModule m = VK_NULL_HANDLE;
+        F.vkCreateShaderModule(D.device, &ci, nullptr, &m);
+        return m;
+    };
+    for (;;) {
+        HlJob j;
+        {
+            std::unique_lock<std::mutex> lk(s_hlp_mu);
+            s_hlp_cv.wait(lk, [] { return !s_hlp_jobs.empty(); });
+            j = std::move(s_hlp_jobs.front());
+            s_hlp_jobs.pop_front();
+        }
+        VkShaderModule vsm = module(j.vs, RSX_SHADER_STAGE_VERTEX), fsm = module(j.ps, RSX_SHADER_STAGE_FRAGMENT);
+        VkPipeline p = VK_NULL_HANDLE;
+        if (vsm && fsm && make_pipeline(j.s, vsm, fsm, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+        if (vsm) F.vkDestroyShaderModule(D.device, vsm, nullptr);
+        if (fsm) F.vkDestroyShaderModule(D.device, fsm, nullptr);
+        std::lock_guard<std::mutex> lk(s_hlp_mu);
+        s_hlp_state[j.key] = p ? 2 : -1;
+        if (p) s_hlp_made[j.key] = p;
+    }
+}
+const Pipe* hl_pipeline(uint64_t k, const PipeState& s0, const ProgParams& pp, const rsx_fp_constant_block& consts)
+{
+    auto it = s_hlp.find(k);
+    if (it != s_hlp.end()) return it->second.p ? &it->second : nullptr;
+    {
+        std::lock_guard<std::mutex> g(s_hlp_mu);
+        auto st = s_hlp_state.find(k);
+        if (st != s_hlp_state.end()) {
+            if (st->second == 1) return nullptr;   // still being made: this frame without highlights
+            Pipe& P = s_hlp[k];
+            P.p = st->second == 2 ? s_hlp_made[k] : VK_NULL_HANDLE;
+            P.nconst = consts.count;
+            if (!P.p) report_add("render: HDR highlights: a composite's variant could not be made -- no highlights there");
+            return P.p ? &P : nullptr;
+        }
+    }
+    std::string vs, ps, why;
+    uint32_t nconst = 0;
+    if (!programs_text(pp, vs, ps, &nconst) || nconst != consts.count || !hl_transform(ps, consts, &why)) {
+        s_hlp[k].p = VK_NULL_HANDLE;
+        char line[200];
+        snprintf(line, sizeof line, "render: HDR highlights: a composite's program not used (%s) -- no highlights there",
+                 why.empty() ? "not translated" : why.c_str());
+        report_add(line);
+        return nullptr;
+    }
+    static bool started = false;
+    if (!started) { started = true; std::thread(hl_worker).detach(); }
+    PipeState s = s0;
+    s.nconst = nconst;
+    std::lock_guard<std::mutex> g(s_hlp_mu);
+    s_hlp_state[k] = 1;
+    s_hlp_jobs.push_back({ k, s, std::move(vs), std::move(ps) });
+    s_hlp_cv.notify_one();
+    return nullptr;
+}
+
+// the images: the capture's 2^(-x) term and the snapshot at the display buffer's size, the gain handed to the runtime;
+// those let go kept until no present can still read them
+struct Hl {
+    Img* e = nullptr; Img* snap = nullptr; Img* gain = nullptr;
+    const Img* db = nullptr; uint32_t frame = ~0u;
+    std::vector<std::pair<Img*, uint64_t>> old;
+    uint64_t presents = 0, captures = 0, gained = 0;
+    int said = 0;   // the strength last said in the log (0: off -- an SDR session says nothing)
+    float said_peak = 0.0f;
+} s_hl;
+void hl_let_go(Img*& o)
+{
+    if (o) s_hl.old.push_back({ o, s_hl.presents });
+    o = nullptr;
+}
+void hl_release_old(bool all)
+{
+    for (size_t i = 0; i < s_hl.old.size();)
+        if (all || s_hl.presents >= s_hl.old[i].second + 3) {
+            s_retired.push_back(s_hl.old[i].first);
+            stats().n_retired++;
+            s_hl.old[i] = s_hl.old.back();
+            s_hl.old.pop_back();
+        } else i++;
+}
+
+// 1: after the final composite (a post-effects draw into the frame's 8-bit target, sampling a 16-bit float one)
+void hl_capture(Batch& b, const Rec* r, Img* t, Img* const* srcs, uint32_t sampled, const rsx_vertex_layout_plan& layout,
+                VkDescriptorSet set, VkDeviceSize o_v, VkDeviceSize o_i, uint32_t n_draw, const VkViewport& v,
+                const VkRect2D& sc)
+{
+    if (t->fmt != VK_FORMAT_R8G8B8A8_UNORM || t->gw != s_frame_gw || t->gh != s_frame_gh || !hl_active()) return;
+    bool fp16 = false;
+    for (uint32_t u = 0; u < 16; u++)
+        fp16 = fp16 || ((sampled >> u & 1) && srcs[u] && srcs[u]->fmt == VK_FORMAT_R16G16B16A16_SFLOAT);
+    if (!fp16) return;
+    rsx_fp_constant_block fc;
+    const Pipe* P = pipeline(r, layout, VK_FORMAT_R16_SFLOAT, &fc, false, true);
+    if (!P) return;
+    if (!s_hl.e || s_hl.e->w != t->w || s_hl.e->h != t->h) {
+        hl_let_go(s_hl.e); hl_let_go(s_hl.snap); hl_let_go(s_hl.gain);
+        s_hl.e = make_image(VK_FORMAT_R16_SFLOAT, t->w, t->h, 1, 2, true);
+        s_hl.snap = make_image(VK_FORMAT_R8G8B8A8_UNORM, t->w, t->h, 1, 4, false);
+        s_hl.gain = make_image(VK_FORMAT_R16_SFLOAT, t->w, t->h, 1, 2, true);
+        if (!s_hl.e || !s_hl.snap || !s_hl.gain) { hl_let_go(s_hl.e); hl_let_go(s_hl.snap); hl_let_go(s_hl.gain); return; }
+        for (Img* o : { s_hl.e, s_hl.snap, s_hl.gain }) { o->gw = t->gw; o->gh = t->gh; o->sc = t->sc; }
+    }
+    for (int rep = hl_repeat(); rep > 0; rep--) {
+    access(b.cb, t, kCopySrc);
+    access(b.cb, s_hl.snap, kCopyDst);
+    VkImageCopy c = {};
+    c.srcSubresource = c.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    c.extent = { t->w, t->h, 1 };
+    F.vkCmdCopyImage(b.cb, t->img, layout_of(t), s_hl.snap->img, layout_of(s_hl.snap), 1, &c);
+    s_hl.snap->written = 1;
+    access(b.cb, s_hl.e, kAttach);
+    VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rbi.renderPass = render_pass(VK_FORMAT_R16_SFLOAT); rbi.framebuffer = framebuffer(s_hl.e);
+    rbi.renderArea = { { 0, 0 }, { s_hl.e->w, s_hl.e->h } };
+    F.vkCmdBeginRenderPass(b.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    F.vkCmdBindPipeline(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, P->p);
+    F.vkCmdSetViewport(b.cb, 0, 1, &v);
+    F.vkCmdSetScissor(b.cb, 0, 1, &sc);
+    F.vkCmdSetStencilReference(b.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    F.vkCmdSetDepthBias(b.cb, 0.0f, 0.0f, 0.0f);
+    const float bc[4] = { 0, 0, 0, 0 };
+    F.vkCmdSetBlendConstants(b.cb, bc);
+    F.vkCmdBindDescriptorSets(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pl, 0, 1, &set, 0, nullptr);
+    F.vkCmdBindVertexBuffers(b.cb, 0, 1, &b.up.b, &o_v);
+    F.vkCmdBindIndexBuffer(b.cb, b.up.b, o_i, VK_INDEX_TYPE_UINT32);
+    F.vkCmdDrawIndexed(b.cb, n_draw, 1, 0, 0, 0);
+    F.vkCmdEndRenderPass(b.cb);
+    mark(b, kSectHdr);
+    s_hl.e->written = 1;
+    }
+    s_hl.db = t;
+    s_hl.frame = r->frame;
+    s_hl.captures++;
+}
+
+// 2: the gain, at the present (the HUD drawn): the knee, the shoulder, the finished picture compared with the snapshot
+const char* const kHlGainPs =
+    "Texture2D    rsx_tex[16] : register(t0);\n"
+    "SamplerState rsx_samp[16] : register(s0);\n"
+    "cbuffer PSConstants : register(b1) { float4 fp_constants[1]; float4 fp_alpha; };\n"
+    "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+    "float4 main(VO i) : SV_TARGET0 {\n"
+    "    const int3 p = int3((int2)i.pos.xy, 0);\n"
+    "    const float P = fp_constants[0].x, k0 = fp_constants[0].y, k1 = fp_constants[0].z;\n"
+    "    const float x = rsx_tex[0].Load(p).r;\n"   // the tone curve's input: the scene's luminance in its units
+    "    if (x <= k0) return float4(1.0, 0.0, 0.0, 1.0);\n"
+    "    const float t = 1.0 - exp(-x), tp = P * (1.0 - exp(-x / P));\n"
+    "    const float g = k0 < 0.0 ? P : (t + (tp - t) * smoothstep(k0, k1, x)) / t;\n"
+    "    const float3 s = rsx_tex[1].Load(p).rgb, d = rsx_tex[2].Load(p).rgb;\n"
+    "    bool keep = all(abs(d - s) <= 0.5 / 255.0);\n"   // nothing drawn over the composite here
+    "    const float sm = max(s.r, max(s.g, s.b)), dm = max(d.r, max(d.g, d.b));\n"
+    "    if (!keep && sm > 16.0 / 255.0 && dm <= sm) keep = all(abs(d - s * (dm / sm)) <= 1.5 / 255.0);\n"   // a fade
+    "    return float4(keep ? g : 1.0, 0.0, 0.0, 1.0);\n"
+    "}\n";
+VkPipeline s_hl_gain_pipe = VK_NULL_HANDLE;
+bool s_hl_gain_failed = false;
+VkPipeline hl_gain_pipeline()
+{
+    if (s_hl_gain_pipe || s_hl_gain_failed) return s_hl_gain_pipe;
+    VkShaderModule vsm = spirv_module(kPresentVs, RSX_SHADER_STAGE_VERTEX);
+    VkShaderModule fsm = spirv_module(kHlGainPs, RSX_SHADER_STAGE_FRAGMENT);
+    PipeState ps = {};
+    ps.kind = kPipeAsp; ps.rt = (uint32_t)VK_FORMAT_R16_SFLOAT; ps.df = (uint32_t)VK_FORMAT_UNDEFINED;
+    ps.color_mask = 0xFFFFFFFFu;
+    if (!vsm || !fsm || make_pipeline(ps, vsm, fsm, &s_hl_gain_pipe) != VK_SUCCESS || !s_hl_gain_pipe) {
+        s_hl_gain_failed = true; s_hl_gain_pipe = VK_NULL_HANDLE;
+        report_add("render: HDR highlights: the gain pass could not be made -- no highlights");
+    }
+    return s_hl_gain_pipe;
+}
+void hl_present(Batch& b, const Rec* r, Img* t, uint32_t fnw, uint32_t fnh)
+{
+    s_hl.presents++;
+    const bool on = hl_active();
+    const int level = on ? hl_level() : 0;
+    float P = hl_peak(level);
+    const float room = rsx_vulkan_backend_hdr_headroom();   // the display's peak over the paper white, 0: unknown
+    if (room > 0.0f && P > room) P = room > 1.0f ? room : 1.0f;
+    const int eff = on && P > 1.0f ? level : 0;   // what the setting does now (frames without a composite aside)
+    if (s_hl.said != eff || (eff && P != s_hl.said_peak)) {
+        char line[200];
+        snprintf(line, sizeof line, "render: HDR highlights %s (strength %d, highest gain %.2f)", eff ? "on" : "off",
+                 eff, eff ? P : 1.0f);
+        report_add(line);
+        fprintf(stderr, "[ppfx] %s\n", line);
+        s_hl.said = eff;
+        s_hl.said_peak = P;
+    }
+    const bool now = eff && s_hl.db == t && s_hl.frame == r->frame && s_hl.e && s_hl.gain && hl_gain_pipeline();
+    if (!now) {
+        rsx_vk_bridge_present_gain(VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, 0.0f, 0.0f, 1.0f);
+        if (!on) { hl_let_go(s_hl.e); hl_let_go(s_hl.snap); hl_let_go(s_hl.gain); s_hl.db = nullptr; }
+        hl_release_old(false);
+        return;
+    }
+    hl_release_old(false);
+    Img* g = s_hl.gain;
+    static int flat = -1;   // DOTHEROES_HDR_HIGHLIGHTS_TEST=flat (tests): the highest gain wherever it may apply at all
+    if (flat < 0) { const char* e = getenv("DOTHEROES_HDR_HIGHLIGHTS_TEST"); flat = e && !strcmp(e, "flat"); }
+    const float c[8] = { P, flat ? -1.0f : kHlKnee, kHlKneeEnd, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    const VkDeviceSize o = upload(b, c, sizeof c);
+    if (o == ~(VkDeviceSize)0 || b.sets >= kSets) {
+        rsx_vk_bridge_present_gain(VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, 0, 0, 1);
+        return;
+    }
+    VkDescriptorSetAllocateInfo dai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    dai.descriptorPool = b.dp; dai.descriptorSetCount = 1; dai.pSetLayouts = &s_dsl;
+    VkDescriptorSet set;
+    if (F.vkAllocateDescriptorSets(D.device, &dai, &set) != VK_SUCCESS) {
+        rsx_vk_bridge_present_gain(VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, 0, 0, 1);
+        return;
+    }
+    b.sets++;
+    VkDescriptorImageInfo ii[16], si[16];
+    Img* srcs[16] = {};
+    for (uint32_t u = 0; u < 16; u++) {
+        ii[u] = { VK_NULL_HANDLE, s_dummy->view, sampled_layout() };
+        si[u] = { s_dummy_smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+    }
+    Img* in[3] = { s_hl.e, s_hl.snap, t };
+    for (int u = 0; u < 3; u++) { ii[u].imageView = in[u]->view; srcs[u] = in[u]; access(b.cb, in[u], kSampled); }
+    VkDescriptorBufferInfo bi[2] = { { b.up.b, o, sizeof c }, { b.up.b, o, sizeof c } };
+    write_set(set, bi, ii, si, srcs);
+    for (int rep = hl_repeat(); rep > 0; rep--) {
+    for (int u = 0; u < 3; u++) access(b.cb, in[u], kSampled);
+    access(b.cb, g, kAttach);
+    VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rbi.renderPass = render_pass(VK_FORMAT_R16_SFLOAT); rbi.framebuffer = framebuffer(g);
+    rbi.renderArea = { { 0, 0 }, { g->w, g->h } };
+    F.vkCmdBeginRenderPass(b.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    F.vkCmdBindPipeline(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_hl_gain_pipe);
+    VkViewport v = { 0.0f, 0.0f, (float)g->w, (float)g->h, 0.0f, 1.0f };
+    F.vkCmdSetViewport(b.cb, 0, 1, &v);
+    VkRect2D sc = { { 0, 0 }, { g->w, g->h } };
+    F.vkCmdSetScissor(b.cb, 0, 1, &sc);
+    F.vkCmdSetStencilReference(b.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    F.vkCmdSetDepthBias(b.cb, 0.0f, 0.0f, 0.0f);
+    const float bc[4] = { 0, 0, 0, 0 };
+    F.vkCmdSetBlendConstants(b.cb, bc);
+    F.vkCmdBindDescriptorSets(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pl, 0, 1, &set, 0, nullptr);
+    F.vkCmdBindVertexBuffers(b.cb, 0, 1, &b.up.b, &o);
+    F.vkCmdDraw(b.cb, 3, 1, 0, 0);
+    F.vkCmdEndRenderPass(b.cb);
+    mark(b, kSectHdr);
+    g->written = 1;
+    }
+    access(b.cb, g, kSampled);   // the layout the runtime's encode reads it in
+    rsx_vk_bridge_present_gain(g->view, layout_of(g), (float)fnw / (float)g->w, (float)fnh / (float)g->h, P);
+    s_hl.gained++;
+}
+
+// beta.7 HDR H2 (development): DOTHEROES_HDR_CENSUS=<file> -- every post-effects draw into an 8-bit frame-size target
+// that samples a 16-bit float target (the final composite) noted: its program (hash, structure), the units it samples
+// and its constants, at first sight of each program and whenever its constants change (up to 40 sets a program). The
+// game's own figures: read on this machine, never kept in git.
+void hdr_census(const Rec* r, const Img* t, Img* const* srcs, uint32_t sampled, const rsx_fp_constant_block& fc)
+{
+    static FILE* f = nullptr;
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DOTHEROES_HDR_CENSUS"); on = e && *e && (f = fopen(e, "ab")) != nullptr; }
+    if (!on || !r->fp || t->fmt != VK_FORMAT_R8G8B8A8_UNORM) return;
+    bool fp16 = false;
+    for (uint32_t u = 0; u < 16; u++) fp16 = fp16 || (srcs[u] && srcs[u]->fmt == VK_FORMAT_R16G16B16A16_SFLOAT);
+    if (!fp16) return;
+    static std::map<uint64_t, std::set<uint64_t>> seen;
+    const uint64_t ch = fnv(fc.values, fc.count * 16u, 1469598103934665603ull);
+    std::set<uint64_t>& s = seen[r->fp->hash];
+    if (s.count(ch) || s.size() >= 40) return;
+    s.insert(ch);
+    std::string line;
+    char b[200];
+    snprintf(b, sizeof b, "composite frame %u t %.3f fp %016llX struct %016llX target %ux%u (guest %ux%u) set %zu units",
+             r->frame, now_ns() / 1e9, (unsigned long long)r->fp->hash,
+             (unsigned long long)rsx_fp_structural_hash(r->fp->bytes.data(), (uint32_t)r->fp->bytes.size(), 0),
+             t->w, t->h, t->gw, t->gh, s.size());
+    line = b;
+    for (uint32_t u = 0; u < 16; u++)
+        if ((sampled >> u & 1) && srcs[u]) {
+            snprintf(b, sizeof b, " u%u:%s:%ux%u", u, srcs[u]->fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? "f16" : "8",
+                     srcs[u]->w, srcs[u]->h);
+            line += b;
+        }
+    snprintf(b, sizeof b, " consts %u:", fc.count);
+    line += b;
+    for (uint32_t i = 0; i < fc.count; i++) {
+        float v[4];
+        memcpy(v, fc.values[i], 16);
+        snprintf(b, sizeof b, " c%u=(%g,%g,%g,%g)", i, v[0], v[1], v[2], v[3]);
+        line += b;
+    }
+    fprintf(f, "%s\n", line.c_str());
+    fflush(f);
+}
+
 void draw(const Rec* r)
 {
     Batch& b = batch(r->frame);
+    const int pti = pt_pass(r);   // beta.7 G0
     wait_for(b, r);
     if (!s_bfull_redo) asp_describe_line(r);   // the post-effects path's draws, in the same description (a "ppfx" line)
     if (r->naclear && !s_bfull_redo) asp_clears(b, r);   // R6: the clears made before it (the game's, asp's)
@@ -3794,8 +4980,22 @@ void draw(const Rec* r)
     const uint32_t W = sf.width, H = sf.height;
     if (!W || !H) { unsupported(r, "no clip"); return; }
     apply_handoffs(b, r);
+    if (ao_on()) ao_before_ppfx(b, r);   // beta.7 G6b: the scene complete -- its occlusion, before the post-effects read it
+    else if (s_ao.a || s_ao.b) ao_release();   // turned off: its images released
     Img* t = target_image(sf.color_location[0] ? 1u : 0u, sf.color_offset[0], rt, bpp, W, H);
     if (!t) { unsupported(r, "target image"); return; }
+    // beta.7 G2: the depth of field's composite -- the draw into the frame's own target that samples it -- skipped
+    // at strength 0 (only it: the game rebuilds the passes before it from the focus every few frames, so which of
+    // them feed nothing else can't be known ahead; they cost about 0.1 ms on an RTX 3070 and keep running)
+    bool is_dof = false;
+    {
+        const uint64_t tkey = akey(sf.color_location[0] ? 1u : 0u, sf.color_offset[0]);
+        const uint32_t su = r->fp ? rsx_fp_texture_units(r->fp->bytes.data(), (uint32_t)r->fp->bytes.size()) : 0;
+        for (uint32_t u = 0; u < 16 && !is_dof; u++)
+            is_dof = (su >> u & 1) && st.samp[u].enable && akey(st.tex[u].location ? 1u : 0u, st.tex[u].offset) == tkey;
+        is_dof = is_dof && t->gw == s_frame_gw && t->gh == s_frame_gh;
+        if (is_dof && dof_now() == 0) { stats().n_dof_skipped++; return; }
+    }
     if (sf.color_location[0]) { t->main_dirty = 1; t->guest_pitch = sf.color_pitch[0]; }   // R6: main memory: written back
     // the vertex layout and the vertices
     rsx_vertex_layout_plan layout;
@@ -3823,7 +5023,12 @@ void draw(const Rec* r)
     else for (uint32_t i = 0; i < n_draw; i++) idx[i] = i;
     // the pipeline
     rsx_fp_constant_block fc;
-    const Pipe* P = pipeline(r, layout, rt, &fc);
+    // the depth of field below full strength: the composite itself blends over the sharp frame it samples (the target
+    // holds it as the draw begins), by its strength -- no pass after it (DOTHEROES_DOF_MIX=pass: the separate mix
+    // pass, development)
+    const int dof_sp = is_dof ? dof_now() : 100;
+    const bool dof_fold = is_dof && dof_sp > 0 && dof_sp < 100 && dof_mix_folded();
+    const Pipe* P = pipeline(r, layout, rt, &fc, dof_fold);
     if (!P) { unsupported(r, "pipeline"); return; }
     // constants: the vertex program's and the viewport epilogue; the fragment
     // program's buffered constants and the alpha/window slot
@@ -3858,6 +5063,7 @@ void draw(const Rec* r)
     VkDescriptorImageInfo ii[16], si[16];
     const uint32_t sampled = rsx_fp_texture_units(r->fp->bytes.data(), (uint32_t)r->fp->bytes.size());
     Img* srcs[16] = {};
+    std::string pdesc;   // beta.7 G0
     uint32_t disabled_read = 0;   // units the program reads that the game has disabled: the placeholder
     for (uint32_t u = 0; u < 16; u++) if ((sampled >> u & 1) && !st.samp[u].enable) disabled_read |= 1u << u;
     if (disabled_read) { stats().n_disabled_unit_draws++; stats().disabled_units.fetch_or(disabled_read); }
@@ -3865,9 +5071,11 @@ void draw(const Rec* r)
         if (!(sampled >> u & 1) || !st.samp[u].enable) continue;
         const Texture& tx = st.tex[u];
         Img* src = nullptr;
+        bool own = false;   // beta.7 G0: described
         auto it = s_targets.find(akey(tx.location ? 1u : 0u, tx.offset));
         if (it != s_targets.end() && it->second->written) src = it->second;
         if (src && src == t) {
+            own = true;
             // its own target: a copy taken just before the draw
             Img*& snap = s_snap[std::make_tuple(t->fmt, t->w, t->h)];
             if (!snap) snap = make_image(t->fmt, t->w, t->h, 1, t->bpp, false);
@@ -3883,6 +5091,9 @@ void draw(const Rec* r)
             src = snap;
             stats().n_feedback++;
         }
+        // beta.7 (#19): a reduced copy reads a scaled target through its area-filtered copy (the rule above)
+        bool area = false;
+        if (src && !own && src->sc > 1.0f && t->sc == 1.0f && area_on()) { src = area_copy(b, src); area = true; }
         s_bfull_tex = false;
         if (!src) src = static_texture(b, r, u, tx);
         if (!src && s_bfull_tex && s_bfull_retry) { s_bfull = true; return; }   // B-006: again in the next batch
@@ -3895,6 +5106,25 @@ void draw(const Rec* r)
             return;
         }
         srcs[u] = src;
+        if (pti >= 0 && pt_describing()) {   // beta.7 G0
+            char d[300];
+            snprintf(d, sizeof d, " | u%u %s %u:%08X %s%s", u,
+                     own ? "own (snapshot)" : it != s_targets.end() && it->second->written ? "target" : "static",
+                     tx.location, tx.offset, img_desc(src).c_str(), area ? " (area copy)" : "");
+            pdesc += d;
+        }
+    }
+    if (pti >= 0) {   // beta.7 G0
+        char d[300];
+        snprintf(d, sizeof d, "target %u:%08X %s", sf.color_location[0], sf.color_offset[0], img_desc(t).c_str());
+        std::lock_guard<std::mutex> g(s_pt_lock);
+        if (s_pt[pti].desc.empty()) s_pt[pti].desc = d;
+        if (pt_describing()) {
+            char h[80];
+            snprintf(h, sizeof h, "passmap frame %u pass %d fp %016llX ", r->frame, pti,
+                     (unsigned long long)(r->fp ? r->fp->hash : 0));
+            s_pt_map += std::string(h) + d + pdesc + "\n";
+        }
     }
     // every sampled image in the layout it is read in, after its writes
     for (uint32_t u = 0; u < 16; u++) if (srcs[u]) access(b.cb, srcs[u], kSampled);
@@ -3961,7 +5191,11 @@ void draw(const Rec* r)
     F.vkCmdSetScissor(b.cb, 0, 1, &s);
     F.vkCmdSetStencilReference(b.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);   // stencil off (checked above)
     F.vkCmdSetDepthBias(b.cb, 0.0f, 0.0f, 0.0f);
-    const float bc[4] = { 0, 0, 0, 0 };   // blend is off (checked above): the constant is never read
+    // blend is off (checked above): the constant is not read -- the record's, as at every draw (issue #20); but the
+    // depth of field's folded composite blends by it: its alpha is the composite's share, the strength
+    float bc[4];
+    blend_constants(st, bc);
+    if (dof_fold) { bc[0] = bc[1] = bc[2] = 0.0f; bc[3] = dof_sp / 100.0f; }
     F.vkCmdSetBlendConstants(b.cb, bc);
     F.vkCmdBindDescriptorSets(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pl, 0, 1, &set, 0, nullptr);
     F.vkCmdBindVertexBuffers(b.cb, 0, 1, &b.up.b, &o_v);
@@ -3970,8 +5204,27 @@ void draw(const Rec* r)
     F.vkCmdDrawIndexed(b.cb, n_draw, 1, 0, 0, 0);
     occ_end(b);
     F.vkCmdEndRenderPass(b.cb);
-    mark(b, kSectDraw);
+    mark(b, pti >= 0 ? (Sect)(16 + pti) : kSectDraw);   // beta.7 G0
+    if (dof_fold) stats().n_dof_mixed++;   // mixed by the composite's own blending
+    if (is_dof && !dof_fold) {   // beta.7 G2: below full strength, mixed with the sharp frame it was drawn from
+        const int sp = dof_sp;
+        VkPipeline mp = sp > 0 && sp < 100 ? dofmix_pipeline(rt) : VK_NULL_HANDLE;
+        if (mp) {
+            access(b.cb, t, kAttach);
+            F.vkCmdBeginRenderPass(b.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+            F.vkCmdBindPipeline(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, mp);
+            const float k[4] = { 0.0f, 0.0f, 0.0f, sp / 100.0f };
+            F.vkCmdSetBlendConstants(b.cb, k);
+            F.vkCmdBindDescriptorSets(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pl, 0, 1, &set, 0, nullptr);
+            F.vkCmdDraw(b.cb, 3, 1, 0, 0);
+            F.vkCmdEndRenderPass(b.cb);
+            mark(b, kSectDraw);
+            stats().n_dof_mixed++;
+        }
+    }
     t->written = 1;
+    hdr_census(r, t, srcs, sampled, fc);   // beta.7 HDR H2 (development)
+    if (!is_dof) hl_capture(b, r, t, srcs, sampled, layout, set, o_v, o_i, n_draw, v, s);   // beta.7 HDR H2
     b.records++;
     stats().n_draws++;
     frame_note(r, W, H);
@@ -4142,7 +5395,7 @@ bool nvidia_d24_bias_half()
 Img* depth_image(uint32_t loc, uint32_t off, VkFormat fmt, uint32_t w, uint32_t h, float sc = -1.0f)
 {
     Img*& o = s_depths[akey(loc, off)];
-    if (sc < 0.0f) sc = target_scale(loc, w, h);
+    if (sc < 0.0f) sc = o && o->depth_only ? shadow_scale(loc, w, h) : target_scale(loc, w, h);
     if (o && (o->fmt != fmt || o->gw < w || o->gh < h || o->sc != sc)) { s_retired.push_back(o); stats().n_retired++; o = nullptr; }
     if (!o) {
         o = make_depth_image(fmt, sdim(w, sc), sdim(h, sc));
@@ -4274,7 +5527,9 @@ void asp_clears(Batch& b, const Rec* r)
         }
         if ((k.mask & 0x03u) && sf.depth_format) {
             const VkFormat df = depth_vkformat(sf.depth_format);
-            Img* d = depth_image(sf.depth_location ? 1u : 0u, sf.depth_offset, df, sf.width, sf.height);
+            const uint32_t dloc = sf.depth_location ? 1u : 0u;   // beta.7 G6: a depth-only surface's, the shadow rule
+            Img* d = depth_image(dloc, sf.depth_offset, df, sf.width, sf.height,
+                                 sf.color_target ? -1.0f : shadow_scale(dloc, sf.width, sf.height));
             if (d) {
                 VkClearDepthStencilValue dv = { k.depth / 16777215.0f, k.stencil };
                 access(b.cb, d, kCopyDst);
@@ -4391,7 +5646,7 @@ void asp_describe_line(const Rec* r)
     const State& st = r->st;
     const Raster& ra = st.raster;
     fprintf(f, "%llu%s prim %u n %u v %u | tgt %08X fmt %u dz %08X | vp %016llx | fp %016llx ctl %08X | blend %u %X/%X %X/%X eq %X/%X | alpha %u %X %u | "
-               "depth %u/%u %X | stencil %u %X ref %u mask %X/%X ops %X/%X/%X | cull %u %X | cmask %08X | zmm %X vz %g..%g x%g+%g | clears %u | tex",
+               "depth %u/%u %X | stencil %u %X ref %u mask %X/%X ops %X/%X/%X | cull %u %X | cmask %08X | bc %08X/%08X | zmm %X vz %g..%g x%g+%g | clears %u | tex",
             (unsigned long long)r->seq, r->kind == kAspDraw ? "" : " ppfx", r->prim, r->count, r->vcount,
             st.surface.color_offset[0], st.surface.color_format,
             st.surface.depth_offset, r->vp ? (unsigned long long)r->vp->hash : 0ull,
@@ -4399,7 +5654,7 @@ void asp_describe_line(const Rec* r)
             ra.blend_sf_a, ra.blend_df_a, ra.blend_eq_rgb, ra.blend_eq_a, ra.alpha_test, ra.alpha_func, ra.alpha_ref,
             ra.depth_test, ra.depth_write, ra.depth_func, ra.stencil_test, ra.stencil_func, ra.stencil_ref, ra.stencil_func_mask,
             ra.stencil_write_mask, ra.stencil_fail, ra.stencil_zfail, ra.stencil_zpass, ra.cull, ra.cull_face, ra.color_mask,
-            ra.zminmax, st.viewport.zmin, st.viewport.zmax, st.viewport.scale[2], st.viewport.offset[2], r->naclear);
+            ra.blend_color, ra.blend_color2, ra.zminmax, st.viewport.zmin, st.viewport.zmax, st.viewport.scale[2], st.viewport.offset[2], r->naclear);
     for (uint32_t u = 0; u < 16; u++)
         if (st.samp[u].enable) fprintf(f, " %u:%02X@%08X", u, st.tex[u].format, st.tex[u].offset);
     fprintf(f, "\n");
@@ -4832,9 +6087,46 @@ static bool skip_fp(uint64_t hash)
     return false;
 }
 
+// beta.7 (issue #20): the tests' census (the compile log only) of the two kinds of draw issue #20 found drawn wrongly
+// -- a blend with the constant colour, and a sampled compressed image with the linear-layout flag and mip levels (its
+// lower levels at the pitch register's row pitch) -- each logged when first met and again when met after a second
+// unseen, so a map change (its load is longer) logs every map that draws one: tests/map_sweep.py check, per map
+void census(const Rec* r)
+{
+    if (!compile_log() || !r->fp) return;
+    static std::unordered_map<uint64_t, double> last;
+    const double now = compile_clock();
+    auto due = [&](uint64_t k) { auto it = last.find(k); const bool d = it == last.end() || now - it->second > 1.0; last[k] = now; return d; };
+    const State& st = r->st;
+    const Raster& ra = st.raster;
+    auto cc = [](uint32_t f) { return f >= 0x8001u && f <= 0x8004u; };
+    if (ra.blend && (cc(ra.blend_sf_rgb) || cc(ra.blend_df_rgb) || cc(ra.blend_sf_a) || cc(ra.blend_df_a))) {
+        const uint64_t k = r->fp->hash ^ (uint64_t)ra.blend_sf_rgb << 48 ^ (uint64_t)ra.blend_df_rgb << 32 ^
+                           (uint64_t)(st.surface.color_format & 0x1Fu) << 24 ^ 0xC0105EB1E4Dull ^
+                           ((uint64_t)ra.blend_color << 32 | ra.blend_color2) * 0x9E3779B97F4A7C15ull;   // each colour
+        if (due(k))
+            fprintf(stderr, "[vk-census] t=%.3f constant-colour-blend factors %04X/%04X %04X/%04X target format %02X colour "
+                            "%08X/%08X fp %016llx\n", now, ra.blend_sf_rgb, ra.blend_df_rgb, ra.blend_sf_a, ra.blend_df_a,
+                    st.surface.color_format & 0x1Fu, ra.blend_color, ra.blend_color2, (unsigned long long)r->fp->hash);
+    }
+    const uint32_t sampled = rsx_fp_texture_units(r->fp->bytes.data(), (uint32_t)r->fp->bytes.size());
+    for (uint32_t u = 0; u < 16; u++) {
+        const Texture& tx = st.tex[u];
+        const uint32_t base = tx.format & 0x9Fu;
+        if (!(sampled >> u & 1) || !st.samp[u].enable || !(tx.format & 0x20u) || base < 0x86u || base > 0x88u ||
+            tx.mipmap < 2 || tx.cubemap || tx.dimension == 3)
+            continue;
+        const uint64_t k = (uint64_t)tx.location << 63 ^ (uint64_t)tx.offset << 16 ^ tx.format ^ 0x7E1D0C0Dull << 32;
+        if (due(k))
+            fprintf(stderr, "[vk-census] t=%.3f pitched-compressed-mipmapped %ux%u levels %u format %02X pitch %u at %u:%08X\n",
+                    now, tx.width, tx.height, tx.mipmap, tx.format, tx.pitch, tx.location, tx.offset);
+    }
+}
+
 void asp_draw(const Rec* r)
 {
     AspProf prof;
+    census(r);
     Batch& b = batch(r->frame);
     wait_for(b, r);
     if (!s_bfull_redo) {   // B-006: a draw recorded again -- its clears were in its first batch
@@ -4862,10 +6154,19 @@ void asp_draw(const Rec* r)
     Img* d = nullptr; VkFormat df = VK_FORMAT_UNDEFINED;
     if (sf.depth_format && (ra.depth_test || ra.stencil_test)) {
         df = depth_vkformat(sf.depth_format);
-        d = depth_image(sf.depth_location ? 1u : 0u, sf.depth_offset, df, W, H, t ? t->sc : -1.0f);
+        const uint32_t dloc = sf.depth_location ? 1u : 0u;
+        d = depth_image(dloc, sf.depth_offset, df, W, H, t ? t->sc : shadow_scale(dloc, W, H));
         if (!d) { unsupported(r, "asp: depth image"); return; }
+        if (!t && !d->depth_only) {   // beta.7 G6: a shadow map (the rule above for it from now on)
+            d->depth_only = true;
+            char z[96];
+            snprintf(z, sizeof z, "%ux%u (game %ux%u)", d->w, d->h, d->gw, d->gh);
+            std::lock_guard<std::mutex> g(s_shadow_lock);
+            s_shadow_sizes.insert(z);
+        }
     }
     if (!t && !d) { unsupported(r, "asp: neither a colour nor a depth target"); return; }
+    if (t && d && ra.depth_test && ao_on()) ao_note(r, t, d);   // beta.7 G6b: the frame's scene
     // the vertex layout, the vertices [0, vcount), the indices
     rsx_vertex_layout_plan layout;
     {
@@ -5118,6 +6419,7 @@ void asp_draw(const Rec* r)
     Img* srcs[16] = {};
     VkImageView views[16] = {};
     uint32_t disabled_read = 0;   // units the program reads that the game has disabled: the placeholder
+    uint32_t texunits = 0;        // beta.7 G5: the units bound to textures (not render targets)
     for (uint32_t u = 0; u < 16; u++) if ((sampled >> u & 1) && !st.samp[u].enable) disabled_read |= 1u << u;
     if (disabled_read) { stats().n_disabled_unit_draws++; stats().disabled_units.fetch_or(disabled_read); }
     for (uint32_t u = 0; u < 16; u++) {
@@ -5134,9 +6436,14 @@ void asp_draw(const Rec* r)
             target_watch_check(src, r, tx.offset);
             if (src == t) { unsupported(r, "asp: a draw sampling its own target"); return; }
             views[u] = view_of(src, tx.remap & 0xFFFFu, tx.format);
-        } else if ((src = static_texture(b, r, u, tx)) || (src = guest_texture_live(b, r, tx)))
+        } else if ((src = static_texture(b, r, u, tx)) || (src = guest_texture_live(b, r, tx))) {
             views[u] = view_of(src, tx.remap & 0xFFFFu, tx.format);
+            texunits |= 1u << u;   // beta.7 G5: a texture, not a render target
+        }
         if (!src && s_bfull_tex && s_bfull_retry) { s_bfull = true; return; }   // B-006: again in the next batch
+        if (src && census_on())   // beta.7 G5 (development): the sampler census
+            census_count(r, d != nullptr, (dt != s_depths.end() && src == dt->second) || (ct != s_targets.end() && src == ct->second),
+                         tx, st.samp[u]);
         if (!src) {
             char why[200];
             snprintf(why, sizeof why, "asp: unit %u (format %02X %ux%u mips %u dim %u cube %u) has no source at %u:%08X", u,
@@ -5153,7 +6460,12 @@ void asp_draw(const Rec* r)
         si[u] = { s_dummy_smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
         if (!srcs[u]) continue;
         ii[u].imageView = views[u];
-        si[u].sampler = sampler(st.samp[u]);
+        // beta.7 G5: the player's texture filtering -- a 3D draw (depth-tested), a texture, linear both ways, mipmapped
+        const Sampler& sm = st.samp[u];
+        const uint32_t tf = d && (texunits >> u & 1) && (sm.min_filter == 4 || sm.min_filter == 6) && sm.mag_filter == 2 &&
+                            st.tex[u].mipmap > 1 ? (uint32_t)texfilt_now() : 1u;
+        if (tf > 1) stats().n_aniso_units++;
+        si[u].sampler = sampler(sm, tf);
     }
     const VkDeviceSize o_vc = upload(b, vcb, sizeof vcb), o_pc = upload(b, pcb.data(), pcb.size());
     const VkDeviceSize o_v = vbuf ? vofs : upload(b, verts.data(), verts.size(), 16);
@@ -5217,7 +6529,8 @@ void asp_draw(const Rec* r)
     // M11.2f: the slope factor times the scale -- the depth's slope per pixel is 1/sc of the guest's
     if (ra.poly_offset_fill) F.vkCmdSetDepthBias(b.cb, units, 0.0f, ra.poly_offset_factor * tsc);
     else F.vkCmdSetDepthBias(b.cb, 0.0f, 0.0f, 0.0f);
-    const float bc[4] = { 0, 0, 0, 0 };   // the blend colour: not described yet (asp's constant-colour blends)
+    float bc[4];   // beta.7 (issue #20): the blend colour the game set (before: always 0 -- the temples' water and lava)
+    blend_constants(st, bc);
     F.vkCmdSetBlendConstants(b.cb, bc);
     F.vkCmdBindDescriptorSets(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pl, 0, 1, &set, 0, nullptr);
     F.vkCmdBindVertexBuffers(b.cb, 0, 1, &vbuf, &o_v);
@@ -6078,7 +7391,8 @@ void rescale_targets(float ns, uint32_t frame)
     for (auto& kv : s_depths) {
         Img* o = kv.second;
         if (!o) continue;
-        const float want = target_scale((uint32_t)(kv.first >> 32), o->gw, o->gh);
+        const float want = o->depth_only ? shadow_scale((uint32_t)(kv.first >> 32), o->gw, o->gh)
+                                         : target_scale((uint32_t)(kv.first >> 32), o->gw, o->gh);
         if (want == o->sc) continue;
         s_retired.push_back(o); stats().n_retired++;
         kv.second = nullptr;   // made again at its next use (depth_image)
@@ -6121,6 +7435,156 @@ void rescale_check(const Rec* r)
     rescale_targets(want, r->frame);
 }
 
+// ---- beta.7 G3: the present stage (docs/BETA7_GRAPHICS_PLAN.md section 4.1) ----------------------------------
+// The frame reaches the window scaled by us, to the exact rectangle the backend letterboxes it into (the backend's own
+// rule: the frame's aspect kept, centred), so the backend's blit is 1:1. Before, the backend's linear blit scaled it,
+// and a blit takes one bilinear sample an output pixel: at 2:1 a true 2x2 average, at 1.5:1 uneven, at 3:1 the middle
+// pixel of each 3x3 only -- no anti-aliasing from a rendering resolution above the window.
+//   above the output (supersampling): an area filter of our own -- every source pixel under an output pixel averaged,
+//     in linear light (the display buffer is gamma 2.2);
+//   below it: DOTHEROES_SCALING=smooth (the default: bilinear, as before) or sharp (each source pixel a block of whole
+//     output pixels, only the seams between blocks blended: the pixel art's edges kept);
+//   the same size: copied, as before.
+// DOTHEROES_PRESENT_FILTER=blit makes the scaling a linear blit again (comparisons). Offscreen there is no window:
+// DOTHEROES_PRESENT_TEST_OUTPUT=WxH (tests) stands in for one, so the frame dumps show what a window would.
+std::atomic<int> s_scaling{ -1 };   // 0 smooth, 1 sharp
+int scaling_now()
+{
+    int v = s_scaling.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = getenv("DOTHEROES_SCALING");
+        v = e && !strcmp(e, "sharp") ? 1 : 0;
+        s_scaling.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+int present_filter_blit()
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DOTHEROES_PRESENT_FILTER"); on = e && !strcmp(e, "blit"); }
+    return on;
+}
+extern const char* const kPresentVs;
+const char* const kPresentVs =
+    "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+    "VO main(uint id : SV_VertexID) {\n"
+    "    VO o; float2 p = float2((id << 1) & 2, id & 2);\n"
+    "    o.uv = p; o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0); return o;\n"
+    "}\n";
+const char* const kPresentPs =
+    "Texture2D    rsx_tex[16] : register(t0);\n"
+    "SamplerState rsx_samp[16] : register(s0);\n"
+    "cbuffer PSConstants : register(b1) { float4 fp_constants[1]; float4 fp_alpha; };\n"
+    "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+    "float3 dec(float3 c) { return pow(max(c, 0.0), 2.2); }\n"
+    "float3 enc(float3 c) { return pow(max(c, 0.0), 1.0 / 2.2); }\n"
+    "float4 main(VO i) : SV_TARGET0 {\n"
+    "    float sw, sh; rsx_tex[0].GetDimensions(sw, sh);\n"
+    "    const float2 src = float2(sw, sh);\n"
+    "    const float2 uv = i.uv * fp_constants[0].xy;\n"
+    "    const float2 reg = src * fp_constants[0].xy;\n"
+    "    const float2 dst = fp_constants[0].zw;\n"
+    "    const float2 ratio = reg / dst;\n"
+    "    if (fp_alpha.x < 0.5) {\n"
+    "        const int nx = min((int)ceil(ratio.x) + 1, 8), ny = min((int)ceil(ratio.y) + 1, 8);\n"
+    "        float3 acc = (float3)0;\n"
+    "        for (int y = 0; y < ny; y++) for (int x = 0; x < nx; x++) {\n"
+    "            const float2 o = (float2(x, y) + 0.5) / float2(nx, ny) - 0.5;\n"
+    "            acc += dec(rsx_tex[0].SampleLevel(rsx_samp[0], uv + o * ratio / src, 0).rgb);\n"
+    "        }\n"
+    "        return float4(enc(acc / (float)(nx * ny)), 1.0);\n"
+    "    }\n"
+    "    const float2 t = uv * src;\n"
+    "    const float2 k = max(floor(dst / reg), 1.0);\n"
+    "    const float2 f = frac(t) - 0.5;\n"
+    "    const float2 r = 0.5 - 0.5 / k;\n"
+    "    const float2 e = (f - clamp(f, -r, r)) * k + 0.5;\n"
+    "    return float4(rsx_tex[0].SampleLevel(rsx_samp[0], (floor(t) + e) / src, 0).rgb, 1.0);\n"
+    "}\n";
+VkPipeline s_present_pipe = VK_NULL_HANDLE;
+bool s_present_failed = false;
+VkSampler s_present_smp = VK_NULL_HANDLE;
+Img* s_present_mid = nullptr;
+VkPipeline present_pipeline()
+{
+    if (s_present_pipe || s_present_failed) return s_present_pipe;
+    VkShaderModule vsm = spirv_module(kPresentVs, RSX_SHADER_STAGE_VERTEX), fsm = spirv_module(kPresentPs, RSX_SHADER_STAGE_FRAGMENT);
+    PipeState ps = {};
+    ps.kind = kPipeAsp; ps.rt = (uint32_t)VK_FORMAT_R8G8B8A8_UNORM; ps.df = (uint32_t)VK_FORMAT_UNDEFINED;
+    ps.color_mask = 0xFFFFFFFFu;
+    VkSamplerCreateInfo ci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    ci.magFilter = ci.minFilter = VK_FILTER_LINEAR; ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    ci.addressModeU = ci.addressModeV = ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (!vsm || !fsm || make_pipeline(ps, vsm, fsm, &s_present_pipe) != VK_SUCCESS || !s_present_pipe ||
+        F.vkCreateSampler(D.device, &ci, nullptr, &s_present_smp) != VK_SUCCESS) {
+        s_present_failed = true; s_present_pipe = VK_NULL_HANDLE;
+        report_add("render: the present stage's scaling pass could not be made -- the frame is scaled by a blit as before");
+    }
+    return s_present_pipe;
+}
+// the rectangle the backend letterboxes a frame of aspect fw:fh into, in an output of ow x oh (its own rule)
+void present_rect(uint32_t fw, uint32_t fh, uint32_t ow, uint32_t oh, uint32_t* rw, uint32_t* rh)
+{
+    const double fa = (double)fw / (double)fh, wa = (double)ow / (double)oh;
+    *rw = ow; *rh = oh;
+    if (wa > fa + 1e-3) *rw = (uint32_t)((double)oh * fa + 0.5);
+    else if (wa < fa - 1e-3) *rh = (uint32_t)((double)ow / fa + 0.5);
+}
+// the frame (t's fnw x fnh) scaled by the pass into an image of rw x rh (ours); nullptr when it can't be
+Img* present_scale(Batch& b, Img* t, uint32_t fnw, uint32_t fnh, uint32_t rw, uint32_t rh, bool down)
+{
+    VkPipeline p = present_pipeline();
+    if (!p) return nullptr;
+    if (!s_present_mid || s_present_mid->w != rw || s_present_mid->h != rh) {
+        if (s_present_mid) s_retired.push_back(s_present_mid);
+        s_present_mid = make_image(VK_FORMAT_R8G8B8A8_UNORM, rw, rh, 1, 4, true);
+        if (!s_present_mid) return nullptr;
+        s_present_mid->gw = rw; s_present_mid->gh = rh;
+    }
+    Img* m = s_present_mid;
+    const float c[8] = { (float)fnw / (float)t->w, (float)fnh / (float)t->h, (float)rw, (float)rh,
+                         down ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0f };
+    const VkDeviceSize o = upload(b, c, sizeof c);
+    if (o == ~(VkDeviceSize)0 || b.sets >= kSets) return nullptr;
+    VkDescriptorSetAllocateInfo dai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    dai.descriptorPool = b.dp; dai.descriptorSetCount = 1; dai.pSetLayouts = &s_dsl;
+    VkDescriptorSet set;
+    if (F.vkAllocateDescriptorSets(D.device, &dai, &set) != VK_SUCCESS) return nullptr;
+    b.sets++;
+    VkDescriptorImageInfo ii[16], si[16];
+    Img* srcs[16] = {};
+    for (uint32_t u = 0; u < 16; u++) {
+        ii[u] = { VK_NULL_HANDLE, s_dummy->view, sampled_layout() };
+        si[u] = { s_dummy_smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+    }
+    ii[0].imageView = t->view; si[0].sampler = s_present_smp; srcs[0] = t;
+    VkDescriptorBufferInfo bi[2] = { { b.up.b, o, sizeof c }, { b.up.b, o, sizeof c } };
+    write_set(set, bi, ii, si, srcs);
+    access(b.cb, t, kSampled);
+    access(b.cb, m, kAttach);
+    VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rbi.renderPass = render_pass(VK_FORMAT_R8G8B8A8_UNORM); rbi.framebuffer = framebuffer(m);
+    rbi.renderArea = { { 0, 0 }, { rw, rh } };
+    F.vkCmdBeginRenderPass(b.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    F.vkCmdBindPipeline(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    VkViewport v = { 0.0f, 0.0f, (float)rw, (float)rh, 0.0f, 1.0f };
+    F.vkCmdSetViewport(b.cb, 0, 1, &v);
+    VkRect2D sc = { { 0, 0 }, { rw, rh } };
+    F.vkCmdSetScissor(b.cb, 0, 1, &sc);
+    F.vkCmdSetStencilReference(b.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    F.vkCmdSetDepthBias(b.cb, 0.0f, 0.0f, 0.0f);
+    const float bc[4] = { 0, 0, 0, 0 };
+    F.vkCmdSetBlendConstants(b.cb, bc);
+    F.vkCmdBindDescriptorSets(b.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pl, 0, 1, &set, 0, nullptr);
+    F.vkCmdBindVertexBuffers(b.cb, 0, 1, &b.up.b, &o);
+    F.vkCmdDraw(b.cb, 3, 1, 0, 0);
+    F.vkCmdEndRenderPass(b.cb);
+    mark(b, kSectDraw);
+    m->written = 1;
+    stats().n_present_scaled++;
+    return m;
+}
+
 void present_native(const Rec* r)
 {
     frame_builds_end();   // M9.2d
@@ -6145,9 +7609,19 @@ void present_native(const Rec* r)
     const uint32_t fgw = t ? (r->flip_w < t->gw ? r->flip_w : t->gw) : 0, fgh = t ? (r->flip_h < t->gh ? r->flip_h : t->gh) : 0;
     const uint32_t fnw = t ? (spos(fgw, t->sc) < t->w ? spos(fgw, t->sc) : t->w) : 0;
     const uint32_t fnh = t ? (spos(fgh, t->sc) < t->h ? spos(fgh, t->sc) : t->h) : 0;
-    if (t && t->written && !rsx_vk_bridge_present_prepare_sized(&target, fnw, fnh, &tw, &th)) {
+    // beta.7 G3: the frame at the output's letterboxed size (a window's, or the tests' stand-in), scaled by us
+    uint32_t ow = 0, oh = 0, rw = fnw, rh = fnh;
+    rsx_vk_bridge_output_size(&ow, &oh);
+    if (!ow || !oh) {
+        static uint32_t tow = ~0u, toh = 0;
+        if (tow == ~0u) { tow = 0; const char* e = getenv("DOTHEROES_PRESENT_TEST_OUTPUT"); if (e) sscanf(e, "%ux%u", &tow, &toh); }
+        ow = tow; oh = toh;
+    }
+    if (t && fnw && fnh && ow >= 16 && oh >= 16) present_rect(fgw ? fgw : fnw, fgh ? fgh : fnh, ow, oh, &rw, &rh);
+    if (t && t->written && !rsx_vk_bridge_present_prepare_sized(&target, rw, rh, &tw, &th)) {
         Batch& b = batch(r->frame);
         wait_for(b, r);
+        hl_present(b, r, t, fnw, fnh);   // beta.7 HDR H2: the highlights' gain for this frame, or none
         access(b.cb, t, kCopySrc);
         VkImageMemoryBarrier ib = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
         ib.srcAccessMask = 0; ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -6161,8 +7635,21 @@ void present_native(const Rec* r)
         bl.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
         bl.dstOffsets[1] = { (int32_t)tw, (int32_t)th, 1 };
         const bool same = bl.srcOffsets[1].x == (int32_t)tw && bl.srcOffsets[1].y == (int32_t)th;
-        F.vkCmdBlitImage(b.cb, t->img, layout_of(t), target, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
-                         same ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+        // beta.7 G3: scaled by the pass when it is down (always) or sharp up; a blit otherwise (smooth up: as before)
+        const bool down = tw < fnw || th < fnh;
+        Img* scaled = !same && !present_filter_blit() && (down || scaling_now() == 1)
+            ? present_scale(b, t, fnw, fnh, tw, th, down) : nullptr;
+        if (scaled) {
+            access(b.cb, scaled, kCopySrc);
+            VkImageCopy cp = {};
+            cp.srcSubresource = cp.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            cp.extent = { tw, th, 1 };
+            F.vkCmdCopyImage(b.cb, scaled->img, layout_of(scaled), target, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+        } else {
+            access(b.cb, t, kCopySrc);
+            F.vkCmdBlitImage(b.cb, t->img, layout_of(t), target, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
+                             same ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+        }
         ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; ib.dstAccessMask = 0;
         F.vkCmdPipelineBarrier(b.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
         mark(b, kSectOther);
@@ -7046,3 +8533,114 @@ void render_resolution_now(uint32_t* w, uint32_t* h, int* why)
     if (why) *why = (int)s_res_why.load(std::memory_order_relaxed);
 }
 }  // namespace ppfx
+
+// beta.7 G0: the measured frames' GPU time by PPFX pass, and the described frame (DOTHEROES_PPFX_PASSTIME)
+namespace ppfx {
+void passtime_report(FILE* f)
+{
+    if (!pt_on()) return;
+    std::lock_guard<std::mutex> g(s_pt_lock);
+    const size_t nf = s_pt_frames.size();
+    if (!nf) { fprintf(f, "passtime: no frame measured (no passtime.on)\n"); return; }
+    uint64_t ppfx = 0;
+    for (int i = 0; i < kPtMax; i++) ppfx += s_pt[i].ns;
+    fprintf(f, "passtime frames %zu gpu_us_per_frame %.1f: ppfx %.1f, other draws (scene, HUD) %.1f, copies %.1f, "
+               "readbacks %.1f, other %.1f, ao %.1f, hdr %.1f; area copies made %llu\n", nf, s_pt_total / 1e3 / nf,
+            ppfx / 1e3 / nf, s_pt_other[0] / 1e3 / nf, s_pt_other[1] / 1e3 / nf, s_pt_other[2] / 1e3 / nf,
+            s_pt_other[3] / 1e3 / nf, s_pt_ao / 1e3 / nf, s_pt_hdr / 1e3 / nf, (unsigned long long)s_area_made);
+    for (int i = 0; i < kPtMax; i++)
+        if (s_pt[i].n)
+            fprintf(f, "passtime pass %d n %llu mean_us %.2f %s\n", i, (unsigned long long)s_pt[i].n,
+                    s_pt[i].ns / 1e3 / s_pt[i].n, s_pt[i].desc.c_str());
+    fputs(s_pt_map.c_str(), f);
+}
+}  // namespace ppfx
+
+// beta.7 G5: the sampler census (DOTHEROES_PPFX_SAMPLER_CENSUS)
+namespace ppfx {
+void hl_report(FILE* f)   // beta.7 HDR H2
+{
+    if (!s_hl.captures && !s_hl.said) return;
+    fprintf(f, "native hdr_highlights captures %llu presents %llu with_gain %llu\n", (unsigned long long)s_hl.captures,
+            (unsigned long long)s_hl.presents, (unsigned long long)s_hl.gained);
+}
+void ao_report(FILE* f)
+{
+    if (!ao_on() && !s_ao.runs && !s_ao_switches) return;
+    fprintf(f, "native ao %d%% (%s resolution): runs %llu, failed %llu; switches %llu, images released %llu, live now %d\n",
+            ao_strength_now(), ao_cfg().half ? "half" : "full", (unsigned long long)s_ao.runs,
+            (unsigned long long)s_ao.no_scene, (unsigned long long)s_ao_switches.load(), (unsigned long long)s_ao.released,
+            (s_ao.a ? 1 : 0) + (s_ao.b ? 1 : 0));
+}
+
+void shadow_report(FILE* f)
+{
+    std::lock_guard<std::mutex> g(s_shadow_lock);
+    if (s_shadow_sizes.empty()) return;
+    fprintf(f, "native shadow_maps x%g (switches %llu): made", shadow_factor(), (unsigned long long)s_shadow_switches.load());
+    for (const auto& z : s_shadow_sizes) fprintf(f, " %s;", z.c_str());
+    fprintf(f, " live now:");
+    for (const auto& kv : s_depths)
+        if (kv.second && kv.second->depth_only) fprintf(f, " %ux%u;", kv.second->w, kv.second->h);
+    fprintf(f, "\n");
+}
+
+void census_report(FILE* f)
+{
+    if (!census_on()) return;
+    std::lock_guard<std::mutex> g(s_cs_lock);
+    if (s_cs_frames.empty()) { fprintf(f, "census: no frame counted (no passtime.on)\n"); return; }
+    uint64_t all = 0, all3d = 0, elig = 0;
+    std::set<uint64_t> tex3d, texelig;
+    for (auto& [k, c] : s_cs) {
+        const bool is3d = k >> 20 & 1, tgt = k >> 19 & 1, mip = k >> 4 & 1;
+        const uint32_t minf = k >> 12 & 7, magf = k >> 8 & 7;
+        all += c.units;
+        if (is3d && !tgt) { all3d += c.units; tex3d.insert(c.tex.begin(), c.tex.end()); }
+        if (is3d && !tgt && mip && (minf == 4 || minf == 6) && magf == 2) { elig += c.units; texelig.insert(c.tex.begin(), c.tex.end()); }
+    }
+    fprintf(f, "census frames %zu units %llu; 3D textures: units %llu, distinct %zu; eligible for anisotropy (3D, a texture, "
+               "linear min and mag, mipmapped): units %llu (%.1f%% of 3D), distinct %zu\n", s_cs_frames.size(),
+            (unsigned long long)all, (unsigned long long)all3d, tex3d.size(), (unsigned long long)elig,
+            all3d ? 100.0 * elig / all3d : 0.0, texelig.size());
+    for (auto& [k, c] : s_cs)
+        fprintf(f, "census class %s %s min %u mag %u mips %s aniso %u: units %llu (%.1f a frame), distinct %zu\n",
+                k >> 20 & 1 ? "3D" : "2D", k >> 19 & 1 ? "target" : "texture", k >> 12 & 7, k >> 8 & 7,
+                k >> 4 & 1 ? "yes" : "no", k & 7, (unsigned long long)c.units, (double)c.units / s_cs_frames.size(), c.tex.size());
+}
+}  // namespace ppfx
+
+// beta.7 G2: the depth of field's strength, live (the in-game menu)
+extern "C" void dotheroes_set_dof_strength(int pct)
+{
+    ppfx::s_dof.store(pct < 0 ? 0 : pct > 100 ? 100 : pct, std::memory_order_relaxed);
+}
+
+// beta.7 G5: the texture filtering, live (the in-game menu): the anisotropy ratio (0 or 1: the game's own)
+extern "C" void dotheroes_set_texture_filtering(int ratio)
+{
+    ppfx::s_texfilt.store(ratio >= 16 ? 16 : ratio >= 8 ? 8 : ratio >= 4 ? 4 : ratio >= 2 ? 2 : 1, std::memory_order_relaxed);
+}
+
+// beta.7 G6: Shadow detail (0 standard, 1 high) and Ambient occlusion (0 off, 1 on), live (the in-game menu)
+extern "C" void dotheroes_set_shadow_detail(int high)
+{
+    const int v = high ? 1 : 0;
+    ppfx::shadow_factor();   // the start's value read first
+    if (ppfx::s_shadow_detail.exchange(v, std::memory_order_relaxed) != v) ppfx::s_shadow_switches++;
+}
+// beta.7 HDR H2: Settings > Display > HDR highlights (0 off: H1's output; 1 low, 2 medium, 3 high), live
+extern "C" void dotheroes_set_hdr_highlights(int level) { ppfx::s_hl_level.store(level < 0 ? 0 : level > 3 ? 3 : level); }
+
+extern "C" void dotheroes_set_ambient_occlusion(int on)
+{
+    const int v = on ? ppfx::kAoOn : 0;
+    ppfx::ao_strength_now();
+    if (ppfx::s_ao_strength.exchange(v, std::memory_order_relaxed) != v) ppfx::s_ao_switches++;
+}
+
+// beta.7 G3: the scaling below the output's size, live (the in-game menu): 0 smooth, 1 sharp
+extern "C" void dotheroes_set_scaling(int sharp)
+{
+    ppfx::s_scaling.store(sharp ? 1 : 0, std::memory_order_relaxed);
+}

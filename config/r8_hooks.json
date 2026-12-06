@@ -44,6 +44,55 @@
    "note": "The update (this, &dt) of the sixth temple's guardian, the dark knight (vtable 0x00FE52C0 slot 8; its parts, 0x00FE5460 and 0x00FE5390, follow it each frame): measured at 30, 60, 144 and 240 fps he travelled 3.5, 4.6 and 5.8 units a second -- more frames, more movement (M11.1b, B-012). The gate calls it at 30 Hz with a step of 1/30 s, as the segmented boss's (port/game_patches.cpp)."
   },
   {
+   "addr": "0x00216404",
+   "host": "dotheroes_tick30_temple3_a",
+   "guard": "g_dotheroes_tick30",
+   "decline": true,
+   "note": "The update (this, &dt) of one of the third temple's guardian's four classes (vtable 0x00FE4B70 slot 8; no other class uses it). Gated by the bosses' rule -- the original's 30 Hz updates -- with the guardian's other three updates, on one 30 Hz clock with a step of 1/30 s. Ungated, no difference was measured once the test's own presses were taken out (docs/BETA7_TIMING.md section 10; port/game_patches.cpp)."
+  },
+  {
+   "addr": "0x0021BA04",
+   "host": "dotheroes_tick30_temple3_b",
+   "guard": "g_dotheroes_tick30",
+   "decline": true,
+   "note": "The update (this, &dt) of one of the third temple's guardian's four classes (vtable 0x00FE4C40 slot 8; no other class uses it). Gated by the bosses' rule -- the original's 30 Hz updates -- with the guardian's other three updates, on one 30 Hz clock with a step of 1/30 s. Ungated, no difference was measured once the test's own presses were taken out (docs/BETA7_TIMING.md section 10; port/game_patches.cpp)."
+  },
+  {
+   "addr": "0x0020A5E8",
+   "host": "dotheroes_tick30_temple3_c",
+   "guard": "g_dotheroes_tick30",
+   "decline": true,
+   "note": "The update (this, &dt) of one of the third temple's guardian's four classes (vtable 0x00FE4AA0 slot 8; no other class uses it). Gated by the bosses' rule -- the original's 30 Hz updates -- with the guardian's other three updates, on one 30 Hz clock with a step of 1/30 s. Ungated, no difference was measured once the test's own presses were taken out (docs/BETA7_TIMING.md section 10; port/game_patches.cpp)."
+  },
+  {
+   "addr": "0x002D7594",
+   "host": "dotheroes_tick30_temple3_d",
+   "guard": "g_dotheroes_tick30",
+   "decline": true,
+   "note": "The update (this, &dt) of the third temple's guardian's fourth class (vtable 0x00FE5DA8 slot 8; no other class uses it; two objects, in the third temple's and the tower's third fights only). Gated with the guardian's other three updates (port/game_patches.cpp, docs/BETA7_TIMING.md section 10)."
+  },
+  {
+   "addr": "0x0027CB90",
+   "host": "dotheroes_tick30_last_a",
+   "guard": "g_dotheroes_tick30",
+   "decline": true,
+   "note": "The update (this, &dt) of the last enemy's class 0x00FE56D0 (fifteen objects; vtable slot 8, no other class uses it). Gated by the bosses' rule -- the original's 30 Hz updates -- with the last enemy's body and falling pieces (B-012) and its two other classes. Ungated, its median speed sometimes reached 3.4-7.0 u/s at 144 fps against 1.5-2.7 at 30; gated, at most 2.29 at every rate (docs/BETA7_TIMING.md section 10; port/game_patches.cpp)."
+  },
+  {
+   "addr": "0x0029E738",
+   "host": "dotheroes_tick30_last_b",
+   "guard": "g_dotheroes_tick30",
+   "decline": true,
+   "note": "The update (this, &dt) of the last enemy's class 0x00FE5BB0 (vtable slot 8, no other class uses it). Gated by the bosses' rule with the last enemy's other classes (docs/BETA7_TIMING.md section 10; port/game_patches.cpp)."
+  },
+  {
+   "addr": "0x002938E0",
+   "host": "dotheroes_tick30_last_c",
+   "guard": "g_dotheroes_tick30",
+   "decline": true,
+   "note": "The update (this, &dt) of the last enemy's falling pieces' companions, 0x00FE5A10 (one a piece; vtable slot 8, no other class uses it). Gated by the bosses' rule with the last enemy's other classes (docs/BETA7_TIMING.md section 10; port/game_patches.cpp)."
+  },
+  {
    "addr": "0x00319AE0",
    "host": "dotheroes_fallpoint_contact",
    "guard": "g_dotheroes_fallpoint30",

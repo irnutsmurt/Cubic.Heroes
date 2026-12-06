@@ -231,6 +231,9 @@ def frame():
 def shot(name):
     im = frame()
     nshot[0] += 1
+    if not im and name != "end" and os.environ.get("DUMP") != "0":   # a script's own shot missed (dof_highres_check
+        # counts these: a capture this machine could not make); not the final picture every run tries, nor without dumps
+        say(f"  shot {name}: no whole frame within 2 s (the frame dump did not keep up); not saved")
     if im:
         # SHOT_FULL=1: the frame as the game drew it (documentation pictures); else a 640x360 picture
         (im if os.environ.get("SHOT_FULL") == "1" else im.resize((640, 360))).save(

@@ -1,0 +1,19 @@
+# the Settings rows' stepping (beta.7 integration): after a restart of the launcher, the Depth of field row shows the
+# value stepping_rapid.nav saved (70%)
+until 200000 PLAY
+wait 30
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+until 20000 Graphics
+expect Graphics
+down
+wait 20
+seek 8000 down 70%
+expect 70%
+quit

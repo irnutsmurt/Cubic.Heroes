@@ -289,6 +289,8 @@ def check(a):
         fails.append(f"no chunk under {a.evidence}")
     unforeseen = translated = planned_total = 0
     kinds = {}   # M11.1b: the texture kinds B-002/B-004 changed ([vk-texture]): map -> {kind}
+    census = {}   # beta.7 (issue #20): constant-colour blends and pitched compressed mipmaps drawn ([vk-census]):
+                  # map -> {kind}
     audio = {}   # M11.1b (a sweep run with --audio): map -> (music ids started, the mix's level)
     for r in chunks:
         name = os.path.basename(r)
@@ -313,6 +315,11 @@ def check(a):
             m = re.search(r"\[vk-texture\] t=[\d.]+ (\S+) (\d+x\d+) levels (\d+)", ln)
             if m:
                 kinds.setdefault(current or "(start)", set()).add(f"{m.group(1)} {m.group(2)}/{m.group(3)}")
+                continue
+            m = re.search(r"\[vk-census\] t=[\d.]+ (constant-colour-blend factors \S+ \S+ target format \w+(?: colour \S+)?|"
+                          r"pitched-compressed-mipmapped \d+x\d+ levels \d+ format \w+ pitch \d+)", ln)
+            if m:
+                census.setdefault(current or "(start)", set()).add(m.group(1))
                 continue
             m = re.search(r"\[(?:sweep|warp)\] t=[\d.]+ map (?:\d+/\d+ )?(\S+)", ln)
             if m:
@@ -395,6 +402,12 @@ def check(a):
         print(f"cube-map and linear mipmapped textures, first met on {len(kinds)} maps:")
         for m in sorted(kinds):
             print(f"  {m}: {', '.join(sorted(kinds[m]))}")
+    if census:   # beta.7 (issue #20): where the two kinds of draw issue #20 found are drawn
+        n_cc = sum(1 for m in census if any(k.startswith("constant") for k in census[m]))
+        n_pc = sum(1 for m in census if any(k.startswith("pitched") for k in census[m]))
+        print(f"census: constant-colour blends on {n_cc} maps, pitched compressed mipmaps on {n_pc} maps:")
+        for m in sorted(census):
+            print(f"  {m}: {'; '.join(sorted(census[m]))}")
     if fails:
         print(f"FAIL ({len(fails)}):")
         for x in fails:

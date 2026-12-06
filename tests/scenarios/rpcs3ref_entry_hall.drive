@@ -1,4 +1,7 @@
 # RPCS3 reference scene entry_hall (tests/rpcs3_reference.py): area 82, the entry hall below the corridor, at RPCS3 camera (14.4, -47.2) (2026-11-09)
+# The walk sets the hero's facing (up and to the right, as in RPCS3's capture); `place` then puts him exactly at the
+# reference's spot -- the camera follows his z (its x is held at the hall's edge, 14.4) -- where the walk alone stopped
+# anywhere within 0.25 (beta.7: a camera 0.22-0.33 short changed 74% of the frame).
 log TitleMovie 120
 sleep 5
 press START
@@ -22,6 +25,7 @@ goto 40.2 -72 0.5 10 soft
 cross UP 82 15
 sleep 3
 goto 16.4 -47.3 0.25 10 soft
+place 16.4 -47.2
 sleep 4
 state area==82 5
 touch describe.trigger

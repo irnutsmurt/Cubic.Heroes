@@ -127,6 +127,11 @@ struct Raster {             // the render state, as the calls gave it
     uint8_t point_sprite;           // 0x1EE4/0x1EE8: cellGcmSetPointSpriteControl's enable
     uint32_t point_sprite_ctl;      // ... and its 0x1EE8 word
     uint16_t line_width;            // R7: cellGcmSetLineWidth (0x03B8, 6.3 fixed point; 8 = 1.0) -- the editor's grid
+    // beta.7 (issue #20): the blend colour, as the RSX receives it -- cellGcmSetBlendColor's two words (0x031C, 0x037C),
+    // or asp's blend setter's colour encoded as it encodes it. Read by the target's format at the draw (blend_constants):
+    // an 8-bit target takes the first word as ARGB8; a 16-bit float target takes two half floats from each word,
+    // red (low) and green (high), then blue (low) and alpha (high). The reset value is 0.
+    uint32_t blend_color, blend_color2;
 };
 struct VertexData {
     uint32_t base_offset, base_index;   // cellGcmSetVertexDataBase
@@ -478,6 +483,10 @@ struct Stats {
     std::atomic<uint64_t> asp_race_checked{0}, asp_race_changed{0};   // R5: guest bytes changed between the record and its native draw
     std::atomic<uint64_t> n_retired{0};   // images replaced at an address (another size or format) and destroyed later
     std::atomic<uint64_t> n_barriers{0}, n_barriers_full{0}, n_handoff_copies{0}, n_snapshot_copies{0};
+    std::atomic<uint64_t> n_area_copies{0};   // beta.7 (#19): area-filtered copies of scaled targets made
+    std::atomic<uint64_t> n_dof_skipped{0}, n_dof_mixed{0};   // beta.7 (#18): composites skipped (0%), mixed
+    std::atomic<uint64_t> n_present_scaled{0};   // beta.7 G3: frames scaled to the output by our pass
+    std::atomic<uint64_t> n_aniso_units{0};      // beta.7 G5: texture units bound with the player's anisotropy
     // draws whose fragment program reads a texture unit the game has disabled (the placeholder's
     // value, ppfx_render.cpp), and those units
     std::atomic<uint64_t> n_disabled_unit_draws{0}, disabled_units{0};
@@ -570,6 +579,11 @@ struct Stats {
     std::atomic<uint64_t> r7_flush_tex{0}, r7_flush_tex_bytes{0}, cc_flush_taken_changed{0};
 };
 Stats& stats();
+void passtime_report(FILE* f);   // beta.7 G0 (ppfx_render.cpp)
+void census_report(FILE* f);     // beta.7 G5 (ppfx_render.cpp)
+void shadow_report(FILE* f);     // beta.7 G6 (ppfx_render.cpp)
+void ao_report(FILE* f);         // beta.7 G6b (ppfx_render.cpp)
+void hl_report(FILE* f);         // beta.7 HDR H2 (ppfx_render.cpp)
 void report_add(const char* line);   // a line in the next report (diagnostics)
 // R7's capture check: a record's guest inputs (vertex ranges, the index
 // buffer, the textures no record drew), one hash a range; `what` names each

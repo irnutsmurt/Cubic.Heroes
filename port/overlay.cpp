@@ -57,9 +57,18 @@ int cellPad_ui_device(void);
 void dotheroes_host_pause(int on);
 void ps3_host_quit(const char* why);
 void rsx_vulkan_backend_request_display(int mode, int vsync) __attribute__((weak));
+/* beta.7 HDR (H1): mode 0 off, 1 on -- on Windows, Windows' HDR switched on for an HDR display and put back (ps3recomp
+ * 0189); the paper white (0 "auto") */
+void rsx_vulkan_backend_request_hdr(int mode, float paper_nits, float peak_nits, float min_nits) __attribute__((weak));
 void nsm_set_volumes(float master, float music, float effects, int mute) __attribute__((weak));
 int dotheroes_set_frame_limit(const char* value);   /* main.cpp: 1 when applied at once */
 int dotheroes_set_render_resolution(const char* value, const char* custom);   /* main.cpp (M11.2f): live */
+void dotheroes_set_dof_strength(int pct) __attribute__((weak));   /* ppfx_render.cpp (beta.7 #18): live */
+void dotheroes_set_scaling(int sharp) __attribute__((weak));   /* ppfx_render.cpp (beta.7 G3): live */
+void dotheroes_set_texture_filtering(int ratio) __attribute__((weak));   /* ppfx_render.cpp (beta.7 G5): live */
+void dotheroes_set_shadow_detail(int high) __attribute__((weak));       /* ppfx_render.cpp (beta.7 G6a): live */
+void dotheroes_set_ambient_occlusion(int on) __attribute__((weak));
+void dotheroes_set_hdr_highlights(int level) __attribute__((weak));   /* ppfx_render.cpp (beta.7 HDR H2): live */     /* ppfx_render.cpp (beta.7 G6b): live */
 void prompts_set_choice(const char* v);   /* prompts.cpp (M11.2g) */
 void cellPad_set_pad_binding(int game_bit, uint32_t pad_bits) __attribute__((weak));
 int cellPad_set_key_binding(int game_bit, const char* key_name) __attribute__((weak));
@@ -160,7 +169,36 @@ std::vector<Item> page_items(int p)
                  { "DOTHEROES_RENDER_RES", "Rendering resolution",
                    { { "native", "Native (the display's)" }, { "1280x720", "1280 x 720" }, { "1920x1080", "1920 x 1080" },
                      { "2560x1440", "2560 x 1440" }, { "3840x2160", "3840 x 2160" }, { "custom", "Custom" } }, 1, "native" },
-                 { "DOTHEROES_VSYNC", "VSync", onoff, 1, "1" } };
+                 { "DOTHEROES_VSYNC", "VSync", onoff, 1, "1" },
+                 /* beta.7: below the window's size, smooth (bilinear) or sharp (whole pixels); live */
+                 { "DOTHEROES_SCALING", "Scaling", { { "smooth", "Smooth" }, { "sharp", "Sharp (whole pixels)" } }, 1,
+                   "smooth" },
+                 /* beta.7 (#18): live; 100% the game's own look, 0% none */
+                 { "DOTHEROES_DOF_STRENGTH", "Depth of field", percent(), 1, "100" },
+                 /* beta.7 G5: anisotropic filtering of the 3D scene's textures; live */
+                 { "DOTHEROES_TEXTURE_FILTERING", "Texture filtering",
+                   { { "game", "Game default" }, { "2", "2x anisotropic" }, { "4", "4x anisotropic" },
+                     { "8", "8x anisotropic" }, { "16", "16x anisotropic" } }, 1, "game" },
+                 /* beta.7 G6: the shadow maps at twice the game's size; contact shading at half resolution; live */
+                 { "DOTHEROES_SHADOW_DETAIL", "Shadow detail", { { "standard", "Standard" }, { "high", "High" } }, 1,
+                   "standard" },
+                 { "DOTHEROES_SHADOW_OCCLUSION", "Ambient occlusion", { { "off", "Off" }, { "on", "On" } }, 1, "off" },
+                 /* beta.7 HDR (H1): HDR output on an HDR display -- on Windows, Windows' HDR turned on for it while the game runs
+                  * (ps3recomp 0189);
+                  * elsewhere a display whose EDID declares HDR (ps3recomp 0188) -- and its brightness of normal scenes
+                  * (the paper white: Windows' own SDR content brightness, or nits); live */
+#ifdef _WIN32
+                 { "DOTHEROES_HDR", "HDR", { { "off", "Off" }, { "on", "On (turns Windows HDR on)" } }, 1, "off" },
+#else
+                 { "DOTHEROES_HDR", "HDR", { { "off", "Off" }, { "on", "On (on an HDR display)" } }, 1, "off" },
+#endif
+                 { "DOTHEROES_HDR_BRIGHTNESS", "HDR brightness",
+                   { { "auto", "Match Windows" }, { "100", "100 nits" }, { "150", "150 nits" }, { "203", "203 nits" },
+                     { "250", "250 nits" }, { "300", "300 nits" }, { "400", "400 nits" } }, 1, "auto" },
+                 /* beta.7 HDR (H2): the scene's highlights above the paper white, by strength; Off: H1's output */
+                 { "DOTHEROES_HDR_HIGHLIGHTS", "HDR highlights",
+                   { { "off", "Off (as SDR)" }, { "low", "Low" }, { "medium", "Medium" }, { "high", "High" } }, 1,
+                   "medium" } };
     case P_AUDIO:
         return { { "DOTHEROES_VOLUME_MASTER", "Master volume", percent(), 1, "100" },
                  { "DOTHEROES_VOLUME_MUSIC", "Music volume", percent(), 1, "100" },
@@ -343,6 +381,47 @@ int apply(const Item& it, const std::string& v)
         return dotheroes_set_render_resolution(v.c_str(), c != g_vals.end() ? c->second.c_str() : "");
     }
     if (k.rfind("DOTHEROES_VOLUME_", 0) == 0 || k == "DOTHEROES_MUTE") { apply_volumes(); return nsm_set_volumes ? 1 : 0; }
+    if (k == "DOTHEROES_HDR" || k == "DOTHEROES_HDR_BRIGHTNESS") {   /* beta.7 HDR (H1): both, as now set */
+        if (!rsx_vulkan_backend_request_hdr) return 0;
+        auto now = [&](const char* key, const char* d) {
+            if (k == key) return v;
+            auto f = g_vals.find(key);
+            return f != g_vals.end() && !f->second.empty() ? f->second : std::string(d);
+        };
+        const std::string h = now("DOTHEROES_HDR", "off"), b = now("DOTHEROES_HDR_BRIGHTNESS", "auto");
+        rsx_vulkan_backend_request_hdr(h == "on" ? 1 : 0, b == "auto" ? 0.0f : (float)atof(b.c_str()), -1.0f, -1.0f);
+        return 1;
+    }
+    if (k == "DOTHEROES_HDR_HIGHLIGHTS") {   /* beta.7 HDR (H2) */
+        if (!dotheroes_set_hdr_highlights) return 0;
+        dotheroes_set_hdr_highlights(v == "off" ? 0 : v == "low" ? 1 : v == "high" ? 3 : 2);
+        return 1;
+    }
+    if (k == "DOTHEROES_SCALING") {   /* beta.7 G3 */
+        if (!dotheroes_set_scaling) return 0;
+        dotheroes_set_scaling(v == "sharp");
+        return 1;
+    }
+    if (k == "DOTHEROES_SHADOW_DETAIL") {   /* beta.7 G6a */
+        if (!dotheroes_set_shadow_detail) return 0;
+        dotheroes_set_shadow_detail(v == "high");
+        return 1;
+    }
+    if (k == "DOTHEROES_SHADOW_OCCLUSION") {   /* beta.7 G6b */
+        if (!dotheroes_set_ambient_occlusion) return 0;
+        dotheroes_set_ambient_occlusion(v == "on");
+        return 1;
+    }
+    if (k == "DOTHEROES_TEXTURE_FILTERING") {   /* beta.7 G5 */
+        if (!dotheroes_set_texture_filtering) return 0;
+        dotheroes_set_texture_filtering(atoi(v.c_str()));   /* game (atoi 0): the game's own */
+        return 1;
+    }
+    if (k == "DOTHEROES_DOF_STRENGTH") {   /* beta.7 (#18) */
+        if (!dotheroes_set_dof_strength) return 0;
+        dotheroes_set_dof_strength(atoi(v.c_str()));
+        return 1;
+    }
     if (k == "LAUNCHER_PROMPTS") {   /* the game's own prompts and screens (the save list) follow the same choice */
         put_env("PS3_UI_PROMPTS", v == "nintendo" ? "switch" : v == "auto" ? "" : v.c_str());
         prompts_set_choice(v.c_str());   /* M11.2g: the game's textures and text, at once */

@@ -182,7 +182,9 @@ static struct {
 
 static void tick30_log_call(uint32_t obj, uint32_t frame, float dt, int due, void (*body)(ppu_context*))
 {
-    const char* what = body == func_001E47C4 ? "head" : body == func_002C8300 ? "knight" : "segment";
+    const char* what = body == func_001E47C4 ? "head" : body == func_002C8300 ? "knight"
+                     : body == func_00216404 || body == func_0021BA04 || body == func_0020A5E8 || body == func_002D7594 ? "temple3"
+                     : body == func_0027CB90 || body == func_0029E738 || body == func_002938E0 ? "last" : "segment";
     int k = -1, free_k = -1;
     for (int i = 0; i < 16; i++) {
         if (g_t30.obj[i].obj == obj) { k = i; break; }
@@ -258,7 +260,26 @@ static int tick30_gate(ppu_context* ctx, void (*body)(ppu_context*))
 
 extern "C" int dotheroes_tick30_boss_segment(ppu_context* ctx) { return tick30_gate(ctx, func_001F2DC0); }
 extern "C" int dotheroes_tick30_boss_head(ppu_context* ctx) { return tick30_gate(ctx, func_001E47C4); }
+/* B-012's update, func_002C8300, is vtable slot 8 of nine classes: the dark knight's body, the second temple's guardian
+ * (its bees), the priest, the last enemy's body and its falling pieces, and four more. All nine stay gated: the
+ * bosses keep the original's 30 Hz gameplay updates. Freed in beta.7's timing audit, the last enemy dropped its
+ * falling pieces about a third less often and the bees zigzagged (docs/BETA7_TIMING.md sections 8-10). */
 extern "C" int dotheroes_tick30_knight_body(ppu_context* ctx) { return tick30_gate(ctx, func_002C8300); }   /* B-012 */
+/* The third temple's guardian: its four classes' updates (vtables 0x00FE4B70, 0x00FE4C40, 0x00FE4AA0, 0x00FE5DA8,
+ * slot 8; each update is its class's alone), gated by the bosses' rule -- the original's 30 Hz updates. Ungated, no
+ * difference was measured once the test's own presses were taken out; its double speed is its second phase, which a
+ * hit starts at any rate, as on the original (docs/BETA7_TIMING.md section 10). */
+extern "C" int dotheroes_tick30_temple3_a(ppu_context* ctx) { return tick30_gate(ctx, func_00216404); }
+extern "C" int dotheroes_tick30_temple3_b(ppu_context* ctx) { return tick30_gate(ctx, func_0021BA04); }
+extern "C" int dotheroes_tick30_temple3_c(ppu_context* ctx) { return tick30_gate(ctx, func_0020A5E8); }
+extern "C" int dotheroes_tick30_temple3_d(ppu_context* ctx) { return tick30_gate(ctx, func_002D7594); }
+/* The last enemy's three other classes (vtables 0x00FE56D0, 0x00FE5BB0, 0x00FE5A10 -- the falling pieces' companions;
+ * slot 8, each update its class's alone), gated with its body and falling pieces by the bosses' rule. Ungated, the
+ * fifteen 0x00FE56D0 objects sometimes ran at 3.4-7.0 u/s at 144 fps against 1.5-2.7 at 30 (docs/BETA7_TIMING.md
+ * section 10). */
+extern "C" int dotheroes_tick30_last_a(ppu_context* ctx) { return tick30_gate(ctx, func_0027CB90); }
+extern "C" int dotheroes_tick30_last_b(ppu_context* ctx) { return tick30_gate(ctx, func_0029E738); }
+extern "C" int dotheroes_tick30_last_c(ppu_context* ctx) { return tick30_gate(ctx, func_002938E0); }
 
 /* Issue #15: see g_dotheroes_fallpoint30. func_00319AE0 (this, the FallPoint; r4, the object in contact). */
 extern "C" { int g_dotheroes_fallpoint30 = 1; }

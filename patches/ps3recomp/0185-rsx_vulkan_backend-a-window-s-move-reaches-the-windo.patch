@@ -1,0 +1,39 @@
+From f23d66ceac0eb4d41f08b86f13448bf3d221aa49 Mon Sep 17 00:00:00 2001
+From: giteaguy <73799093+irnutsmurt@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 09:51:32 -0800
+Subject: [PATCH] rsx_vulkan_backend: a window's move reaches the window-place
+ record again, HDR's display recheck noted apart (beta.7 H1)
+
+0183's check for a move or a display change (HDR's recheck of the window's display) was placed in the event loop's
+if/else chain, before the windowed-mode branch: a move event stopped there, so the window's place (kept by the port for
+the next session) was no longer recorded on a move -- with HDR on or off. The check is now a statement of its own ahead
+of the chain, which is as before 0182.
+---
+ libs/video/rsx_vulkan_backend.c | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 4185ee0..affa6bf 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -7261,12 +7261,14 @@ int rsx_vulkan_backend_pump_messages(void)
+         }
+     }
+     while (SDL_PollEvent(&e)) {
++        /* beta.7 HDR: the window's display may be another -- noted apart from the chain below, which a move must still
++         * reach (the window's place, kept for the next session) */
++        if (e.type == SDL_WINDOWEVENT && (e.window.event == SDL_WINDOWEVENT_MOVED ||
++                                         e.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED))
++            s_hdr.os_recheck = 1;
+         if (e.type == SDL_QUIT) {
+             if (!g_ps3_host_close_request || !g_ps3_host_close_request(0)) quit = 1;   /* the port asks first */
+         }
+-        if (e.type == SDL_WINDOWEVENT && (e.window.event == SDL_WINDOWEVENT_MOVED ||
+-                                         e.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED))
+-            s_hdr.os_recheck = 1;   /* beta.7 HDR: the window's display may be another */
+         else if (e.type == SDL_WINDOWEVENT && s_vk.window && s_win.mode == 0) {
+             const Uint32 f = SDL_GetWindowFlags(s_vk.window);
+             const int maxed = (f & SDL_WINDOW_MAXIMIZED) != 0;
+-- 
+2.56.0.windows.3
+

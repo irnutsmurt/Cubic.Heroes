@@ -1,0 +1,23 @@
+# Shadow detail and Ambient occlusion turned off live in the in-game menu (beta.7 G6): tests/shadow_ao_check.py runs it
+# after shadow_ao_on.drive saved High and On. Three frames at the start's (saved) settings; the menu (Shadow detail,
+# left: Standard; Ambient occlusion, left: Off), closed; three frames.
+#! saves build/checkpoints/castle-front
+#! env DOTHEROES_DEV_STATE=1 DOTHEROES_OVERLAY_TEST=1 PS3_VERBOSE=0 SHOT_EVERY=0 DUMP=1 SHOT_FULL=1 PS3RECOMP_VK_DUMP_EVERY=1 DOTHEROES_FPS=30
+#! secs 300
+include ../scenarios/common.drive
+
+log TitleMovie 120
+sleep 6
+call continue
+sleep 8
+press CROSS                 # "Change characters?" NO, when a slow first start missed the first
+state life>0 60
+sleep 8
+shot start-0
+shot start-1
+shot start-2
+write overlay.input open wait wait wait wait down wait wait a wait wait wait wait down wait down wait down wait down wait down wait down wait wait left wait wait down wait wait left wait wait wait b wait wait b
+sleep 6
+shot off-0
+shot off-1
+shot off-2

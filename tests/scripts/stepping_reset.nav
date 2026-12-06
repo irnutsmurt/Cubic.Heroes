@@ -1,0 +1,30 @@
+# the Settings rows' stepping (beta.7 integration): the Depth of field row (100%) left three times in quick succession,
+# then at once Restore the defaults, confirmed, and the launcher closed: the reset comes after the writes already sent
+# (the defaults saved, 100%), never overtaken by them
+until 200000 PLAY
+wait 30
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+until 20000 Graphics
+expect Graphics
+down
+wait 20
+seek 8000 down 100%
+expect 100%
+left 3
+expect 70%
+seek 8000 down Restore the defaults
+expect Restore the defaults
+a
+wait 20
+seek 200 left Restore
+expect Restore
+a
+wait 2
+quit

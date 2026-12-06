@@ -1,0 +1,22 @@
+# the Scaling row on Settings > Graphics by controller (beta.7 G3): Sharp (whole pixels) -> Smooth (tests/launcher_dof_setting.py checks
+# what is saved)
+until 200000 PLAY
+wait 30
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+rb
+wait 60
+until 20000 Graphics
+expect Graphics
+down
+wait 20
+seek 8000 down Sharp (whole pixels)
+expect Sharp (whole pixels)
+right
+wait 30
+expect Smooth
+quit

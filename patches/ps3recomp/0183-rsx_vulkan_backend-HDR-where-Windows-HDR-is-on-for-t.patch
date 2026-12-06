@@ -1,0 +1,245 @@
+From cc4d6868258958828cdc6f84bf2a0fe687ef718e Mon Sep 17 00:00:00 2001
+From: giteaguy <73799093+irnutsmurt@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 07:12:26 -0800
+Subject: [PATCH] rsx_vulkan_backend: HDR where Windows' HDR is on for the
+ window's display; the paper white from Windows (beta.7 H1)
+
+"On" (mode 1) now asks the system for the display the window is mostly on before an HDR swapchain is made. Windows:
+DXGI (dxgi.dll loaded when asked) -- IDXGIOutput6::GetDesc1's colour space, G2084/P2020 when Windows' HDR is on, and the
+display's luminance range (its EDID's) -- and DisplayConfig's SDR white level ("SDR content brightness"). Windows' HDR
+off for that display: SDR, said once in the log. The surface's own list cannot tell: it offers HDR10 and scRGB with
+Windows' HDR off (RTX 3070). Elsewhere the system is not asked and the list decides, as before.
+
+The paper white "auto" (0) is Windows' SDR white level, so the game matches the desktop, else 203 nits (ITU-R
+BT.2408). The metadata's range is the display's own where the port gives none. While "on" is asked, the system is
+asked again every 2 s and after the window moves or changes display: Windows' HDR switched, or the window on another
+display, makes the swapchain again; a new SDR white level takes effect at the next frame.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libs/video/rsx_vulkan_backend.c | 127 ++++++++++++++++++++++++++++++--
+ libs/video/rsx_vulkan_backend.h |  10 ++-
+ 2 files changed, 127 insertions(+), 10 deletions(-)
+
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index dbc3275..b45d617 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -67,6 +67,7 @@
+  * Windows). Same include style as cellPad and cellAudio. */
+ #include <SDL2/SDL.h>
+ #include <SDL2/SDL_vulkan.h>
++#include <SDL2/SDL_syswm.h>   /* dotheroes beta.7 HDR: the window's monitor (Windows) */
+ 
+ #include <stddef.h>
+ #include <stdint.h>
+@@ -81,6 +82,8 @@
+  * Backend-local names, so MinGW's own pthread headers cannot clash. */
+ #define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
++#define COBJMACROS
++#include <dxgi1_6.h>   /* dotheroes beta.7 HDR: the display's HDR state (dxgi.dll loaded when asked) */
+ typedef SRWLOCK vk_mutex_t;
+ static inline void vk_mutex_init(vk_mutex_t* m)    { InitializeSRWLock(m); }
+ static inline void vk_mutex_lock(vk_mutex_t* m)    { AcquireSRWLockExclusive(m); }
+@@ -2269,6 +2272,10 @@ typedef struct {
+     int meta_ok;                  /* VK_EXT_hdr_metadata enabled */
+     PFN_vkSetHdrMetadataEXT set_meta;
+     float meta_paper;             /* the paper white the metadata last gave */
++    int os_on;                    /* the system for the window's display: 1 HDR on, 0 off, -1 unknown (not Windows) */
++    float os_peak, os_min, os_white;   /* its range (the EDID's, advisory) and SDR white level, nits */
++    u32 os_checked;               /* SDL ticks of the last query */
++    int os_recheck;               /* the window moved or the display changed: query at the next pump */
+     int failed;                   /* an HDR swapchain's objects could not be made: SDR from then on */
+     int said;                     /* "HDR asked, not offered": said once */
+     /* the offscreen test (PS3RECOMP_VK_HDR_TEST) */
+@@ -2289,9 +2296,9 @@ static float vk_hdr_bitsf(u32 u) { float f; memcpy(&f, &u, 4); return f; }
+  * the window's next message pump; the paper white takes effect at the next frame. */
+ void rsx_vulkan_backend_request_hdr(int mode, float paper_nits, float peak_nits, float min_nits)
+ {
+-    if (paper_nits >= 40.0f && paper_nits <= 2000.0f)
++    if (paper_nits == 0.0f || (paper_nits >= 40.0f && paper_nits <= 2000.0f))   /* 0: "auto" */
+         __atomic_store_n(&s_hdr_req.paper, vk_hdr_fbits(paper_nits), __ATOMIC_RELEASE);
+-    if (peak_nits > 0.0f) __atomic_store_n(&s_hdr_req.peak, vk_hdr_fbits(peak_nits), __ATOMIC_RELEASE);
++    if (peak_nits >= 0.0f) __atomic_store_n(&s_hdr_req.peak, vk_hdr_fbits(peak_nits), __ATOMIC_RELEASE);
+     if (min_nits >= 0.0f) __atomic_store_n(&s_hdr_req.minl, vk_hdr_fbits(min_nits), __ATOMIC_RELEASE);
+     if (mode >= 0 && mode <= 3 && __atomic_exchange_n(&s_hdr_req.want, mode, __ATOMIC_ACQ_REL) != mode)
+         __atomic_store_n(&s_hdr_req.changed, 1, __ATOMIC_RELEASE);
+@@ -2308,13 +2315,94 @@ static int vk_hdr_want(void)
+     return __atomic_load_n(&s_hdr_req.want, __ATOMIC_ACQUIRE);
+ }
+ 
++/* the paper white: the development override, else the port's setting, else ("auto", 0) the system's SDR white level for
++ * the window's display -- Windows' "SDR content brightness", so the game matches the desktop -- else ITU-R BT.2408's
++ * reference white, 203 nits */
+ static float vk_hdr_paper(void)
+ {
+     const char* e = getenv("PS3RECOMP_VK_HDR_PAPER");
+     const float env = e ? (float)atof(e) : 0.0f;
+     if (env >= 40.0f && env <= 2000.0f) return env;
+     const float p = vk_hdr_bitsf(__atomic_load_n(&s_hdr_req.paper, __ATOMIC_ACQUIRE));
+-    return p >= 40.0f ? p : 203.0f;   /* ITU-R BT.2408's reference white */
++    if (p >= 40.0f) return p;
++    const float w = vk_hdr_bitsf(__atomic_load_n((u32*)&s_hdr.os_white, __ATOMIC_ACQUIRE));
++    return w >= 40.0f && w <= 2000.0f ? w : 203.0f;
++}
++
++/* what the system says of the display the window is mostly on. Windows: DXGI (IDXGIOutput6::GetDesc1) -- its colour
++ * space G2084/P2020 when Windows' HDR is on for it, its luminance range from the EDID -- and DisplayConfig's SDR white
++ * level (1000 = 80 nits). The surface's format list cannot tell: it lists HDR formats with HDR off (the RTX 3070).
++ * Elsewhere: unknown, the surface's list decides. 0 when known. */
++static int vk_hdr_os_query(void)
++{
++    s_hdr.os_checked = SDL_GetTicks();
++#ifdef _WIN32
++    if (!s_vk.window) return -1;
++    SDL_SysWMinfo wi;
++    SDL_VERSION(&wi.version);
++    if (!SDL_GetWindowWMInfo(s_vk.window, &wi)) return -1;
++    HMONITOR mon = MonitorFromWindow(wi.info.win.window, MONITOR_DEFAULTTONEAREST);
++    static HMODULE dx;
++    static HRESULT (WINAPI *create)(REFIID, void**);
++    if (!dx && (dx = LoadLibraryA("dxgi.dll")) != NULL)
++        create = (HRESULT (WINAPI *)(REFIID, void**))(void*)GetProcAddress(dx, "CreateDXGIFactory1");
++    if (!create) return -1;
++    IDXGIFactory1* f = NULL;
++    if (FAILED(create(&IID_IDXGIFactory1, (void**)&f)) || !f) return -1;
++    int on = -1;
++    float peak = 0.0f, minl = 0.0f, white = 0.0f;
++    WCHAR dev[32] = { 0 };
++    for (UINT a = 0; on < 0; a++) {
++        IDXGIAdapter1* ad = NULL;
++        if (IDXGIFactory1_EnumAdapters1(f, a, &ad) != S_OK) break;
++        for (UINT i = 0; on < 0; i++) {
++            IDXGIOutput* out = NULL;
++            if (IDXGIAdapter1_EnumOutputs(ad, i, &out) != S_OK) break;
++            IDXGIOutput6* o6 = NULL;
++            if (SUCCEEDED(IDXGIOutput_QueryInterface(out, &IID_IDXGIOutput6, (void**)&o6)) && o6) {
++                DXGI_OUTPUT_DESC1 d;
++                if (SUCCEEDED(IDXGIOutput6_GetDesc1(o6, &d)) && d.Monitor == mon) {
++                    on = d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
++                    peak = d.MaxLuminance; minl = d.MinLuminance;
++                    memcpy(dev, d.DeviceName, sizeof dev);
++                }
++                IDXGIOutput6_Release(o6);
++            }
++            IDXGIOutput_Release(out);
++        }
++        IDXGIAdapter1_Release(ad);
++    }
++    IDXGIFactory1_Release(f);
++    if (on < 0) return -1;
++    UINT32 np = 0, nm = 0;
++    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) == ERROR_SUCCESS && np && np <= 32 && nm <= 64) {
++        DISPLAYCONFIG_PATH_INFO paths[32];
++        DISPLAYCONFIG_MODE_INFO modes[64];
++        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths, &nm, modes, NULL) == ERROR_SUCCESS)
++            for (UINT32 k = 0; k < np; k++) {
++                DISPLAYCONFIG_SOURCE_DEVICE_NAME sn;
++                memset(&sn, 0, sizeof sn);
++                sn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME; sn.header.size = sizeof sn;
++                sn.header.adapterId = paths[k].sourceInfo.adapterId; sn.header.id = paths[k].sourceInfo.id;
++                if (DisplayConfigGetDeviceInfo(&sn.header) != ERROR_SUCCESS || wcscmp(sn.viewGdiDeviceName, dev)) continue;
++                DISPLAYCONFIG_SDR_WHITE_LEVEL wl;
++                memset(&wl, 0, sizeof wl);
++                wl.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL; wl.header.size = sizeof wl;
++                wl.header.adapterId = paths[k].targetInfo.adapterId; wl.header.id = paths[k].targetInfo.id;
++                if (DisplayConfigGetDeviceInfo(&wl.header) == ERROR_SUCCESS) white = (float)wl.SDRWhiteLevel / 1000.0f * 80.0f;
++            }
++    }
++    const int was = s_hdr.os_on;
++    s_hdr.os_on = on; s_hdr.os_peak = peak; s_hdr.os_min = minl;
++    __atomic_store_n((u32*)&s_hdr.os_white, vk_hdr_fbits(on ? white : 0.0f), __ATOMIC_RELEASE);
++    if (was != on)
++        VK_LOG("the window's display: Windows HDR %s (%.0f-%.0f nits, SDR white %.0f nits)\n", on ? "on" : "off",
++               (double)minl, (double)peak, (double)white);
++    return 0;
++#else
++    s_hdr.os_on = -1;
++    return -1;
++#endif
+ }
+ 
+ /* the window's image the frame and the overlays go into: the swapchain's, or in HDR the 8-bit compose image */
+@@ -2479,8 +2567,10 @@ static void vk_hdr_metadata(void)
+ {
+     if (!s_hdr.meta_ok || !s_hdr.set_meta || !s_vk.swapchain) return;
+     const float paper = vk_hdr_paper();
+-    const float peak = vk_hdr_bitsf(__atomic_load_n(&s_hdr_req.peak, __ATOMIC_ACQUIRE));
+-    const float minl = vk_hdr_bitsf(__atomic_load_n(&s_hdr_req.minl, __ATOMIC_ACQUIRE));
++    float peak = vk_hdr_bitsf(__atomic_load_n(&s_hdr_req.peak, __ATOMIC_ACQUIRE));
++    float minl = vk_hdr_bitsf(__atomic_load_n(&s_hdr_req.minl, __ATOMIC_ACQUIRE));
++    if (peak <= 0.0f) peak = s_hdr.os_peak;   /* the display's own (DXGI), where the port gave none */
++    if (minl <= 0.0f) minl = s_hdr.os_min;
+     VkHdrMetadataEXT md = { .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
+         .displayPrimaryRed = { 0.640f, 0.330f }, .displayPrimaryGreen = { 0.300f, 0.600f },
+         .displayPrimaryBlue = { 0.150f, 0.060f }, .whitePoint = { 0.3127f, 0.3290f },
+@@ -2754,7 +2844,17 @@ static int vk_create_swapchain(void)
+     int hdr_mode = 0;
+     VkSurfaceFormatKHR hfmt = { VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+     {
+-        const int want = s_hdr.failed ? 0 : vk_hdr_want();
++        int want = s_hdr.failed ? 0 : vk_hdr_want();
++        if (want == 1) {   /* "on": only where the system says HDR is on for this display (unknown: the list decides) */
++            vk_hdr_os_query();
++            if (s_hdr.os_on == 0) {
++                if (!s_hdr.said) {
++                    s_hdr.said = 1;
++                    VK_LOG("HDR is on in the settings, but Windows' HDR is off for this display: SDR\n");
++                }
++                want = 0;
++            }
++        }
+         const int order[2] = { want == 2 ? 2 : 1, want == 1 ? 2 : 0 };
+         for (int k = 0; want && k < 2 && !hdr_mode && (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT); k++)
+             for (u32 i = 0; order[k] && i < nf && !hdr_mode; i++) {
+@@ -7096,10 +7196,25 @@ int rsx_vulkan_backend_pump_messages(void)
+     }
+     if (__atomic_exchange_n(&s_win_req.vsync_changed, 0, __ATOMIC_ACQ_REL)) s_win.pending = 1;
+     if (__atomic_exchange_n(&s_hdr_req.changed, 0, __ATOMIC_ACQ_REL)) s_win.pending = 1;   /* beta.7 HDR */
++    /* beta.7 HDR: while HDR is wanted ("on"), the system's state for the window's display looked at again every 2 s
++     * and after a move or a display change: Windows' HDR switched, or the window on another display, makes the
++     * swapchain again; a new SDR white level takes effect at the next frame (the paper white's "auto") */
++    if (s_vk.window && vk_hdr_want() == 1 && !s_hdr.failed &&
++        (s_hdr.os_recheck || SDL_GetTicks() - s_hdr.os_checked >= 2000)) {
++        s_hdr.os_recheck = 0;
++        const int was = s_hdr.os_on;
++        if (vk_hdr_os_query() == 0 && was >= 0 && s_hdr.os_on != was) {
++            s_hdr.said = 0;
++            s_win.pending = 1;
++        }
++    }
+     while (SDL_PollEvent(&e)) {
+         if (e.type == SDL_QUIT) {
+             if (!g_ps3_host_close_request || !g_ps3_host_close_request(0)) quit = 1;   /* the port asks first */
+         }
++        if (e.type == SDL_WINDOWEVENT && (e.window.event == SDL_WINDOWEVENT_MOVED ||
++                                         e.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED))
++            s_hdr.os_recheck = 1;   /* beta.7 HDR: the window's display may be another */
+         else if (e.type == SDL_WINDOWEVENT && s_vk.window && s_win.mode == 0) {
+             const Uint32 f = SDL_GetWindowFlags(s_vk.window);
+             const int maxed = (f & SDL_WINDOW_MAXIMIZED) != 0;
+diff --git a/libs/video/rsx_vulkan_backend.h b/libs/video/rsx_vulkan_backend.h
+index 2783144..00f1778 100644
+--- a/libs/video/rsx_vulkan_backend.h
++++ b/libs/video/rsx_vulkan_backend.h
+@@ -80,10 +80,12 @@ int  rsx_vulkan_backend_window_rect(int out[5]);
+ /* M10.2: a display mode (0 windowed, 1 borderless, 2 exclusive; -1 unchanged) and VSync (1, 0; -1 unchanged) while
+  * the game runs -- made on the window's thread; the current mode (-1 without a window) */
+ void rsx_vulkan_backend_request_display(int mode, int vsync);
+-/* dotheroes beta.7 HDR: the window's output -- mode 0 SDR, 1 HDR (HDR10, else scRGB), 2 scRGB only, 3 HDR10 only; the
+- * paper white, the display's peak and minimum in nits (< 0: kept). A new mode takes effect at the next swapchain (the
+- * window's next message pump), the paper white at the next frame. The port asks for HDR only where the system says it
+- * is on for the window's display. */
++/* dotheroes beta.7 HDR: the window's output -- mode 0 SDR; 1 HDR where the system says HDR is on for the window's display
++ * (Windows: DXGI; elsewhere the surface's list), HDR10 else scRGB; 2 scRGB only, 3 HDR10 only (development: whatever the
++ * system says). The paper white in nits (0: "auto", the system's SDR white level, else 203), the display's peak and
++ * minimum (0: the system's), each < 0 to keep it. A new mode takes effect at the next swapchain (the window's next
++ * message pump), the paper white at the next frame; while mode 1 is asked, Windows' HDR switched or the window moved to
++ * another display is followed within 2 s. */
+ void rsx_vulkan_backend_request_hdr(int mode, float paper_nits, float peak_nits, float min_nits);
+ /* the window's output now: 0 SDR, 1 HDR10, 2 scRGB */
+ int rsx_vulkan_backend_hdr_state(void);
+-- 
+2.56.0.windows.3
+
